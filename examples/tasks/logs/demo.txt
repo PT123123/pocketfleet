@@ -1,0 +1,5 @@
+2026-10-24 09:00:00 INFO node started
+2026-10-24 09:00:01 WARN low battery
+2026-10-24 09:00:02 ERROR network timeout
+2026-10-24 09:00:03 ERROR network timeout
+2026-10-24 09:00:04 INFO connected
