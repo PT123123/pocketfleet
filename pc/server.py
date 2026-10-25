@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from worker.tasks import CATALOG, validate_task
+from worker.tasks import CATALOG, requirements_for, validate_task
 
 MAX_BODY = 48 * 1024 * 1024
 LEASE_SECONDS = 120
@@ -29,6 +29,9 @@ class Store:
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, target TEXT, kind TEXT,
           payload TEXT, state TEXT, device TEXT, created REAL, updated REAL, result TEXT);
         ''')
+        columns = {row['name'] for row in self.db.execute('PRAGMA table_info(jobs)')}
+        if 'depends_on' not in columns:
+            self.db.execute('ALTER TABLE jobs ADD COLUMN depends_on TEXT')
         self.db.commit()
         token_path = self.directory / 'token.txt'
         if not token_path.exists():
@@ -53,7 +56,7 @@ class Store:
             rows = self.db.execute('SELECT * FROM jobs WHERE id=?' if job_id else
                                    'SELECT * FROM jobs ORDER BY created DESC LIMIT 100',
                                    (job_id,) if job_id else ()).fetchall()
-            items = [{k: (json.loads(r[k]) if r[k] and k == 'result' else r[k])
+            items = [{k: (json.loads(r[k]) if r[k] and k in ('result', 'depends_on') else r[k])
                       for k in r.keys() if k != 'payload'} for r in rows]
             if not job_id:
                 for item in items:
@@ -65,11 +68,19 @@ class Store:
         kind = data.get('kind')
         payload = data.get('payload', {})
         validate_task(kind, payload)
+        dependencies = data.get('depends_on', [])
+        if not isinstance(dependencies, list) or len(dependencies) > 32 or any(not isinstance(dep, str) for dep in dependencies):
+            raise ValueError('depends_on must be a list of at most 32 job IDs')
+        if len(set(dependencies)) != len(dependencies):
+            raise ValueError('depends_on contains duplicate IDs')
         job_id, now = uuid.uuid4().hex, time.time()
         with self.lock:
-            self.db.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)',
+            for dependency in dependencies:
+                if not self.db.execute('SELECT 1 FROM jobs WHERE id=?', (dependency,)).fetchone():
+                    raise ValueError('Unknown dependency job: ' + dependency)
+            self.db.execute('INSERT INTO jobs(id,target,kind,payload,state,device,created,updated,result,depends_on) VALUES(?,?,?,?,?,?,?,?,?,?)',
                             (job_id, data.get('target') or '', kind, json.dumps(payload),
-                             'queued', None, now, now, None))
+                             'queued', None, now, now, None, json.dumps(dependencies)))
             self.db.commit()
         return {'id': job_id, 'state': 'queued'}
 
@@ -92,10 +103,26 @@ class Store:
             active = self.db.execute("SELECT id FROM jobs WHERE device=? AND state='running'", (device,)).fetchone()
             candidates = [] if active else self.db.execute("SELECT * FROM jobs WHERE state='queued' AND (target='' OR target=?) ORDER BY created", (device,)).fetchall()
             info = data.get('info') or {}
+            eligible = []
+            for candidate in candidates:
+                dependencies = json.loads(candidate['depends_on'] or '[]')
+                if not dependencies:
+                    eligible.append(candidate)
+                    continue
+                states = [self.db.execute('SELECT state FROM jobs WHERE id=?', (dep,)).fetchone() for dep in dependencies]
+                if any(state is None or state['state'] == 'failed' for state in states):
+                    self.db.execute("UPDATE jobs SET state='failed',result=?,updated=? WHERE id=?",
+                                    (json.dumps({'error': 'A dependency job failed'}), time.time(), candidate['id']))
+                elif all(state['state'] == 'done' for state in states):
+                    eligible.append(candidate)
+            candidates = eligible
             supported = info.get('tasks', ['organize', 'ffmpeg', 'agent'])
-            row = next((candidate for candidate in candidates if candidate['kind'] in supported and
-                        (not CATALOG[candidate['kind']].get('requires') or
-                         info.get(CATALOG[candidate['kind']]['requires']))), None)
+            def node_supports(candidate):
+                payload = json.loads(candidate['payload'])
+                operation = payload.get('operation') or next(iter(CATALOG[candidate['kind']]['operations']), '')
+                return candidate['kind'] in supported and all(info.get(requirement) for requirement in
+                    requirements_for(candidate['kind'], operation, payload.get('options')))
+            row = next((candidate for candidate in candidates if node_supports(candidate)), None)
             if row:
                 self.db.execute("UPDATE jobs SET state='running', device=?, updated=? WHERE id=?",
                                 (device, time.time(), row['id']))

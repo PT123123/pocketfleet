@@ -25,6 +25,23 @@ else:
 MAX_BYTES = 24 * 1024 * 1024
 MAX_FILES = 1000
 STOP = threading.Event()
+_MEDIACODEC_AVAILABLE = None
+
+
+def has_mediacodec_encoder():
+    global _MEDIACODEC_AVAILABLE
+    if _MEDIACODEC_AVAILABLE is None:
+        binary = shutil.which('ffmpeg')
+        if not binary:
+            _MEDIACODEC_AVAILABLE = False
+        else:
+            try:
+                result = subprocess.run([binary, '-hide_banner', '-encoders'], capture_output=True,
+                                        text=True, timeout=10)
+                _MEDIACODEC_AVAILABLE = result.returncode == 0 and 'h264_mediacodec' in result.stdout
+            except (OSError, subprocess.SubprocessError):
+                _MEDIACODEC_AVAILABLE = False
+    return _MEDIACODEC_AVAILABLE
 
 
 def unpack(encoded, destination):
@@ -68,6 +85,16 @@ def pack(directory):
 
 
 def read_document(path):
+    if path.suffix.lower() == '.pdf':
+        binary = shutil.which('pdftotext')
+        if not binary:
+            return '(PDF 正文未提取；请安装 Termux poppler，或使用 ocr 任务识别扫描件)'
+        try:
+            result = subprocess.run([binary, '-layout', str(path), '-'], capture_output=True,
+                                    timeout=60, check=True)
+            return result.stdout[:160000].decode('utf-8', 'replace')[:40000]
+        except (subprocess.SubprocessError, OSError):
+            return '(PDF 正文提取失败)'
     if path.suffix.lower() == '.docx':
         with zipfile.ZipFile(path) as document:
             info = document.getinfo('word/document.xml')
@@ -78,7 +105,9 @@ def read_document(path):
             return '\n'.join(''.join(p.itertext()) for p in root.findall('.//w:p', ns))[:40000]
     if path.suffix.lower() in ('.txt', '.md', '.csv', '.json', '.log', '.srt'):
         return path.read_bytes()[:160000].decode('utf-8-sig', 'replace')[:40000]
-    return '(未提取正文；支持 txt/md/csv/json/log/srt/docx)'
+    if path.suffix.lower() == '.xlsx':
+        return '(XLSX 请使用 table / xlsx_to_csv 或 xlsx_to_json 转换)'
+    return '(未提取正文；支持 txt/md/csv/json/log/srt/docx/pdf)'
 
 
 def organize(inputs, outputs):
@@ -104,27 +133,48 @@ def organize(inputs, outputs):
     (outputs / 'documents.md').write_text('# 文档正文汇总\n\n' + '\n'.join(texts), encoding='utf-8')
     (outputs / 'report.md').write_text(f'# 整理报告\n\n共整理 {len(rows)} 个文件。\n\n'
                                       '原始相对目录保留在 organized/ 分类目录内。正文提取见 documents.md。\n'
-                                      '此任务不调用大模型；PDF、旧版 DOC 和 XLSX 仅分类。\n', encoding='utf-8')
+                                      '此任务不调用大模型；PDF 正文依赖 pdftotext，XLSX 请用 table 转换，扫描件请用 OCR。\n', encoding='utf-8')
     return f'Organized {len(rows)} files'
 
 
-def run_ffmpeg(inputs, outputs, operation):
+def run_ffmpeg(inputs, outputs, operation, options=None):
     binary = shutil.which('ffmpeg')
     if not binary:
         raise ValueError('ffmpeg missing; run pkg install ffmpeg in Termux')
     files = sorted(p for p in inputs.rglob('*') if p.is_file())
     if len(files) != 1:
         raise ValueError('ffmpeg requires exactly one input file')
-    options = {
+    parameters = options or {}
+    templates = {
         'audio': ['-vn', '-c:a', 'libmp3lame', '-b:a', '128k', str(outputs / 'audio.mp3')],
         'thumbnail': ['-frames:v', '1', '-vf', 'scale=640:-2', str(outputs / 'thumbnail.jpg')],
-        'compress': ['-vf', 'scale=trunc(min(1280\\,iw)/2)*2:-2', '-c:v', 'libx264', '-preset', 'ultrafast',
-                     '-crf', '28', '-c:a', 'aac', '-b:a', '96k', str(outputs / 'compressed.mp4')]
+        'normalize': ['-vn', '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11', '-c:a', 'aac', '-b:a', '160k', str(outputs / 'normalized.m4a')],
     }
-    if operation not in options:
+    if operation == 'compress':
+        preset = parameters.get('preset', 'balanced')
+        speed, crf = {'fast': ('ultrafast', '30'), 'balanced': ('veryfast', '27'), 'small': ('medium', '23')}[preset]
+        hardware = parameters.get('hardware', 'auto')
+        codec = 'libx264'
+        if hardware == 'android':
+            encoders = subprocess.run([binary, '-hide_banner', '-encoders'], capture_output=True, text=True, timeout=10).stdout
+            if 'h264_mediacodec' not in encoders:
+                raise ValueError('This ffmpeg build/device does not provide h264_mediacodec')
+            codec = 'h264_mediacodec'
+        templates['compress'] = ['-vf', 'scale=trunc(min(1280\\,iw)/2)*2:-2', '-c:v', codec]
+        if codec == 'h264_mediacodec':
+            templates['compress'] += ['-b:v', {'fast': '2M', 'balanced': '1.5M', 'small': '1M'}[preset]]
+        else:
+            templates['compress'] += ['-preset', speed, '-crf', crf]
+        templates['compress'] += ['-c:a', 'aac', '-b:a', '96k', str(outputs / 'compressed.mp4')]
+    if operation == 'split':
+        seconds = parameters.get('segment_seconds', 60)
+        templates['split'] = ['-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28', '-c:a', 'aac',
+                              '-f', 'segment', '-segment_time', str(seconds), '-reset_timestamps', '1',
+                              '-segment_format', 'mp4', str(outputs / 'segment-%03d.mp4')]
+    if operation not in templates:
         raise ValueError('Unsupported ffmpeg operation')
     command = [binary, '-nostdin', '-y', '-hide_banner', '-loglevel', 'error', '-threads', '2',
-               '-i', str(files[0])] + options[operation]
+               '-i', str(files[0])] + templates[operation]
     # Bound output size on disk. No shell execution or user-supplied command strings.
     command[-1:-1] = ['-fs', str(MAX_BYTES - 1024)]
     with (outputs / 'ffmpeg.log').open('wb') as log:
@@ -136,6 +186,9 @@ def run_ffmpeg(inputs, outputs, operation):
                     raise RuntimeError('Worker stopping')
                 if time.monotonic() - started > 600:
                     raise RuntimeError('ffmpeg exceeded 10 minutes')
+                produced = [p for p in outputs.rglob('*') if p.is_file()]
+                if len(produced) > 120 or sum(p.stat().st_size for p in produced) > MAX_BYTES:
+                    raise RuntimeError('Media output exceeds 120 files / 24 MiB')
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -146,8 +199,10 @@ def run_ffmpeg(inputs, outputs, operation):
                     process.wait()
     if process.returncode:
         raise RuntimeError((outputs / 'ffmpeg.log').read_bytes()[-4000:].decode('utf-8', 'replace'))
-    if operation != 'thumbnail' and any(p.stat().st_size >= MAX_BYTES - 2048 for p in outputs.iterdir()):
+    if operation != 'thumbnail' and any(p.stat().st_size >= MAX_BYTES - 2048 for p in outputs.rglob('*') if p.is_file()):
         raise ValueError('Media output hit size limit; use a shorter input')
+    if operation == 'split' and not 1 <= len(list(outputs.glob('segment-*.mp4'))) <= 120:
+        raise ValueError('Video slice count must be 1..120')
     (outputs / 'ffmpeg.log').unlink(missing_ok=True)
     return f'ffmpeg {operation} completed'
 
@@ -256,7 +311,7 @@ def execute(job, home, config):
     if job['kind'] == 'organize':
         summary = organize(inputs, outputs)
     elif job['kind'] == 'ffmpeg':
-        summary = run_ffmpeg(inputs, outputs, payload.get('operation') or 'audio')
+        summary = run_ffmpeg(inputs, outputs, payload.get('operation') or 'audio', payload.get('options'))
     elif job['kind'] == 'agent':
         summary = run_agent(root, config, payload.get('prompt', '请整理这些文档。'))
     elif job['kind'] in CATALOG:
@@ -306,11 +361,14 @@ class Worker:
 
     def tick(self):
         info = {'python': platform.python_version(), 'platform': platform.machine(),
-                'ffmpeg': bool(shutil.which('ffmpeg')), 'ffprobe': bool(shutil.which('ffprobe')), 'agent': bool(
+                'ffmpeg': bool(shutil.which('ffmpeg')), 'ffprobe': bool(shutil.which('ffprobe')),
+                'tesseract': bool(shutil.which('tesseract')), 'pdftoppm': bool(shutil.which('pdftoppm')),
+                'mediacodec': has_mediacodec_encoder(),
+                'pdftotext': bool(shutil.which('pdftotext')), 'agent': bool(
                     (self.config.get('llm', {}).get('key') or os.environ.get('FLEET_API_KEY')) and
                     (self.config.get('llm', {}).get('model') or os.environ.get('FLEET_MODEL'))),
                 'free_mb': shutil.disk_usage(self.home).free // (1024 * 1024), 'busy': self.busy}
-        info.update({'worker_version': '0.2.0', 'tasks': available_tasks(info)})
+        info.update({'worker_version': '0.3.0', 'tasks': available_tasks(info)})
         # Refresh the lease before uploading a possibly large result.
         response = self.request('/api/poll', {'id': self.config['id'], 'name': self.config.get('name', platform.node()),
                                             'info': info, 'busy': self.busy})

@@ -14,6 +14,7 @@ import time
 import unittest
 import wave
 import zipfile
+from unittest.mock import patch
 
 from pc.client import Client, pack_input, submit_task
 from pc.server import Store, make_server
@@ -73,6 +74,66 @@ class TaskTests(unittest.TestCase):
                 self.assertEqual(rows[0][operation], hashlib.new(operation, '你好'.encode()).hexdigest())
                 self.assertEqual(json.loads(result['duplicates.json']), [['a.txt', 'sub/b.txt']])
                 self.assertIn('a.txt'.encode(), result[operation + 'sums.txt'])
+
+    def test_checksum_verify_reports_changes_and_missing_paths(self):
+        generated = self.run_task('checksum', {'ok.txt': 'same', 'changed.txt': 'old', 'missing.txt': 'gone'}, 'sha512')
+        result = self.run_task('checksum', {'checksums.json': generated['checksums.json'],
+                                            'ok.txt': 'same', 'changed.txt': 'new', 'extra.txt': 'new'}, 'verify')
+        report = json.loads(result['verification.json'])
+        self.assertEqual(report['ok'], 1)
+        self.assertEqual(report['changed'], ['changed.txt'])
+        self.assertEqual(report['missing'], ['missing.txt'])
+        self.assertEqual(report['unlisted'], ['extra.txt'])
+
+    def test_xlsx_workbook_conversion_multiple_sheets_shared_strings_and_blanks(self):
+        source = io.BytesIO()
+        with zipfile.ZipFile(source, 'w') as book:
+            book.writestr('xl/workbook.xml', '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="一览" sheetId="1" r:id="rId1"/><sheet name="Second" sheetId="2" r:id="rId2"/></sheets></workbook>')
+            book.writestr('xl/_rels/workbook.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>')
+            book.writestr('xl/sharedStrings.xml', '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>姓名</t></si><si><t>城市</t></si><si><t>林</t></si><si><t>杭州</t></si></sst>')
+            book.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="C2" t="s"><v>3</v></c></row></sheetData></worksheet>')
+            book.writestr('xl/worksheets/sheet2.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>value</t></is></c></row><row r="2"><c r="A2"><v>12</v></c></row></sheetData></worksheet>')
+        result = self.run_task('table', {'report.xlsx': source.getvalue()}, 'xlsx_to_json')
+        self.assertEqual(json.loads(result['report_一览.json']), [{'姓名': '林', 'column_2': '', '城市': '杭州'}])
+        self.assertEqual(json.loads(result['report_Second.json']), [{'value': '12'}])
+
+    def test_ocr_image_and_pdf_with_mocked_termux_tools(self):
+        from worker.tasks import ocr_task
+        source = self.root / 'ocr'
+        source.mkdir()
+        image_path, pdf_path = source / 'page.jpg', source / 'scan.pdf'
+        image_path.write_bytes(b'not used by mocked binaries')
+        pdf_path.write_bytes(b'not used by mocked binaries')
+        output = self.root / 'ocr-output'
+        output.mkdir()
+        def fake_run(command, **kwargs):
+            if command[0] == 'pdftoppm':
+                Path(command[-1] + '-01.png').write_bytes(b'page')
+                return subprocess.CompletedProcess(command, 0, b'', b'')
+            return subprocess.CompletedProcess(command, 0, '中文识别'.encode(), b'')
+        with patch('worker.tasks.shutil.which', side_effect=lambda name: name), \
+             patch('worker.tasks.subprocess.run', side_effect=fake_run):
+            ocr_task(source, output, 'recognize', {'language': 'chi_sim'}, threading.Event())
+        self.assertIn('中文识别', (output / 'page.txt').read_text(encoding='utf-8'))
+        self.assertIn('中文识别', (output / 'scan.txt').read_text(encoding='utf-8'))
+
+    def test_video_subtitle_ocr_samples_frames_and_writes_srt(self):
+        from worker.tasks import video_subtitle_ocr
+        source = self.root / 'video'
+        source.mkdir()
+        (source / 'clip.mp4').write_bytes(b'video')
+        output = self.root / 'video-output'
+        output.mkdir()
+        def fake_run(command, **kwargs):
+            if command[0] == 'ffmpeg':
+                Path(command[-1].replace('%04d', '0001')).write_bytes(b'frame')
+            return subprocess.CompletedProcess(command, 0, b'hello subtitle\n', b'')
+        with patch('worker.tasks.shutil.which', side_effect=lambda name: name), \
+             patch('worker.tasks.subprocess.run', side_effect=fake_run):
+            video_subtitle_ocr(source, output, {'sample_seconds': 5, 'language': 'eng'}, threading.Event())
+        content = (output / 'video-ocr.srt').read_text(encoding='utf-8')
+        self.assertIn('00:00:00,000 --> 00:00:05,000', content)
+        self.assertIn('hello subtitle', content)
 
     def test_dedupe_keeps_unique_content_and_preserves_input(self):
         result = self.run_task('dedupe', {'a.txt': 'same', 'b.txt': 'same', 'sub/c.txt': 'other'})
@@ -203,13 +264,16 @@ class TaskTests(unittest.TestCase):
         self.assertNotIn('filename', report['format'])
 
     def test_catalog_validation_and_old_worker_compatibility(self):
-        self.assertEqual(len(self.client.request('/api/catalog')), 13)
+        self.assertEqual(len(self.client.request('/api/catalog')), 14)
         job = self.store.submit({'kind': 'checksum'})
         self.assertIsNone(self.store.poll({'id': 'old-worker'})['job'])
         self.assertEqual(self.store.poll({'id': 'new-worker', 'info': {'tasks': ['checksum']}})['job']['id'], job['id'])
         for kind, payload in [('image', {'options': {'width': 0}}), ('text', {'operation': 'search'}),
                               ('text', {'options': {'encoding': 'unknown'}}), ('subtitle', {'options': {'offset_seconds': float('inf')}}),
-                              ('archive', {'operation': 'shell'}), ('table', {'options': []})]:
+                              ('archive', {'operation': 'shell'}), ('table', {'options': []}),
+                              ('ffmpeg', {'operation': 'split', 'options': {'segment_seconds': 0}}),
+                              ('ffmpeg', {'operation': 'compress', 'options': {'preset': 'insane'}}),
+                              ('ocr', {'operation': 'recognize', 'options': {'language': ';rm -rf'}})]:
             with self.subTest(kind=kind, payload=payload), self.assertRaises(ValueError):
                 validate_task(kind, payload)
         result = subprocess.run([sys.executable, '-m', 'pc.client', 'catalog'], capture_output=True, timeout=10)

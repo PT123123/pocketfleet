@@ -2,7 +2,11 @@ import argparse
 import base64
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import tempfile
+import time
 import urllib.request
 import zipfile
 import uuid
@@ -25,6 +29,156 @@ class Client:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
             raise RuntimeError(exc.read().decode('utf-8', 'replace')) from exc
+
+
+def write_manifest(path, data):
+    path = Path(path)
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(temporary, path)
+
+
+def unpack_result(archive_data, destination):
+    destination = Path(destination).resolve()
+    destination.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(archive_data, validate=True))) as archive:
+        entries = archive.infolist()
+        if len(entries) > 1000 or sum(entry.file_size for entry in entries) > MAX_INPUT:
+            raise ValueError('Workflow stage output exceeds 1000 files / 24 MiB')
+        for entry in entries:
+            relative = Path(*Path(entry.filename).parts)
+            target = (destination / relative).resolve()
+            if (Path(entry.filename).is_absolute() or '..' in relative.parts or ':' in entry.filename or
+                    '\\' in entry.filename or not target.is_relative_to(destination) or
+                    (entry.external_attr >> 16) & 0o170000 == 0o120000):
+                raise ValueError('Unsafe workflow result path')
+            if entry.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(archive.read(entry))
+
+
+def run_workflow(client, source, steps, target='', workflow_root='data/workflows', on_progress=None,
+                 dependency_mode=False, timeout_seconds=7200):
+    """Run ordered steps locally, while each step remains a normal queued job."""
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 20:
+        raise ValueError('A workflow must contain 1..20 steps')
+    for step in steps:
+        validate_task(step.get('kind'), {'operation': step.get('operation'), 'options': step.get('options', {}),
+                                        'prompt': step.get('prompt', '')})
+    if not source and any(not CATALOG[step['kind']].get('optional_input') for step in steps):
+        raise ValueError('Workflow needs an input file or folder')
+    workflow_id = uuid.uuid4().hex
+    directory = Path(workflow_root) / workflow_id
+    directory.mkdir(parents=True, exist_ok=False)
+    manifest_path = directory / 'workflow.json'
+    manifest = {'id': workflow_id, 'state': 'running', 'input': str(Path(source).resolve()) if source else None,
+                'steps': [{'index': index, 'kind': step['kind'], 'operation': step.get('operation'),
+                           'state': 'pending'} for index, step in enumerate(steps, 1)]}
+    write_manifest(manifest_path, manifest)
+    previous_job = None
+    started = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix='pocketfleet-workflow-') as temp:
+            current_input = source
+            for index, step in enumerate(steps, 1):
+                payload = {'operation': step.get('operation'), 'options': step.get('options', {}),
+                           'prompt': step.get('prompt', '')}
+                payload['archive'] = pack_input(current_input)
+                request = {'kind': step['kind'], 'target': target, 'payload': payload}
+                if dependency_mode and previous_job:
+                    request['depends_on'] = [previous_job]
+                job = client.request('/api/jobs', request)
+                row = manifest['steps'][index - 1]
+                row.update({'state': job['state'], 'job_id': job['id'],
+                            'depends_on': request.get('depends_on', [])})
+                previous_job = job['id']
+                write_manifest(manifest_path, manifest)
+                if on_progress:
+                    on_progress(index, len(steps), row['state'])
+                while True:
+                    if time.monotonic() - started > timeout_seconds:
+                        raise TimeoutError(f'Workflow timed out waiting for step {index}')
+                    current = client.request('/api/jobs/' + job['id'])
+                    row['state'] = current['state']
+                    write_manifest(manifest_path, manifest)
+                    if current['state'] in ('done', 'failed'):
+                        break
+                    time.sleep(2)
+                if current['state'] != 'done':
+                    row['error'] = (current.get('result') or {}).get('error', 'Step failed')
+                    raise RuntimeError(f'Workflow step {index} failed: {row["error"]}')
+                archive = (current.get('result') or {}).get('archive')
+                if not archive:
+                    raise RuntimeError(f'Workflow step {index} returned no result archive')
+                archive_path = directory / f'step-{index:02d}-result.zip'
+                archive_path.write_bytes(base64.b64decode(archive, validate=True))
+                row['result_archive'] = str(archive_path.resolve())
+                write_manifest(manifest_path, manifest)
+                next_input = Path(temp) / f'step-{index:02d}'
+                unpack_result(archive, next_input)
+                current_input = next_input
+            manifest['state'] = 'done'
+    except Exception as exc:
+        manifest['state'] = 'failed'
+        manifest['error'] = str(exc)
+        raise
+    finally:
+        manifest['updated'] = time.time()
+        manifest['manifest'] = str(manifest_path.resolve())
+        write_manifest(manifest_path, manifest)
+    return manifest
+
+
+def save_batch_results(client, manifest_path, destination):
+    manifest = json.loads(Path(manifest_path).read_text(encoding='utf-8-sig'))
+    jobs = manifest.get('jobs', [])
+    if not jobs:
+        raise ValueError('Batch manifest contains no jobs')
+    output = Path(destination)
+    if output.exists():
+        raise ValueError('Output already exists; choose a new filename')
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as result_zip:
+        mapping, used, total = [], set(), 0
+        for index, item in enumerate(jobs, 1):
+            job = client.request('/api/jobs/' + item['id'])
+            if job['state'] != 'done':
+                raise ValueError(f'Batch job {item["id"][:8]} is {job["state"]}; finish all jobs before collecting')
+            data = (job.get('result') or {}).get('archive')
+            if not data:
+                raise ValueError('Batch job has no result archive: ' + item['id'])
+            source_name = str(item.get('input', f'item-{index:03}'))
+            relative_source = Path(source_name.replace('\\', '/'))
+            if relative_source.is_absolute() or '..' in relative_source.parts or ':' in source_name:
+                raise ValueError('Unsafe input name in batch manifest')
+            prefix = relative_source.with_suffix('').as_posix()
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(data, validate=True))) as part:
+                for entry in part.infolist():
+                    name = Path(entry.filename)
+                    if (name.is_absolute() or '..' in name.parts or ':' in entry.filename or
+                            '\\' in entry.filename or (entry.external_attr >> 16) & 0o170000 == 0o120000):
+                        raise ValueError('Unsafe path in batch result')
+                    final = f'results/{prefix}/{name.as_posix()}'
+                    if final in used:
+                        final = f'results/{prefix}-{item["id"][:8]}/{name.as_posix()}'
+                    used.add(final)
+                    if len(used) > 1000:
+                        raise ValueError('Combined batch results exceed 1000 files')
+                    if not entry.is_dir():
+                        content = part.read(entry)
+                        total += len(content)
+                        if total > MAX_INPUT:
+                            raise ValueError('Combined batch results exceed 24 MiB uncompressed')
+                        result_zip.writestr(final, content)
+            mapping.append({'input': source_name, 'job_id': item['id'], 'state': job['state']})
+        result_zip.writestr('batch-manifest.json', json.dumps(mapping, ensure_ascii=False, indent=2))
+    if len(buffer.getvalue()) > MAX_INPUT:
+        raise ValueError('Combined batch results exceed 24 MiB')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(buffer.getvalue())
+    return str(output.resolve())
 
 
 def pack_input(source):

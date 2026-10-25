@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from pc.client import Client, save_result, submit_task
+from pc.client import Client, run_workflow, save_batch_results, save_result, submit_task
 from pc.server import Store, make_server
 from worker.tasks import CATALOG, supports_per_file, validate_task
 
@@ -94,7 +94,12 @@ class Console:
         ttk.Label(body, text='最近 100 个任务（双击查看详情）').pack(anchor='w')
         self.jobs = self.tree(body, ('kind', 'state', 'device', 'id'), ('类型', '状态', '执行设备', '任务 ID'), 4)
         self.jobs.bind('<Double-1>', lambda _: self.details())
-        ttk.Button(body, text='下载所选任务结果 ZIP', command=self.download).pack(anchor='e', pady=6)
+        result_actions = ttk.Frame(body)
+        result_actions.pack(fill='x', pady=6)
+        ttk.Button(result_actions, text='下载所选任务结果 ZIP', command=self.download).pack(side='right')
+        ttk.Button(result_actions, text='收集最近按文件批次', command=self.download_batch).pack(side='right', padx=5)
+        ttk.Button(result_actions, text='新建顺序工作流', command=self.workflow_dialog).pack(side='left')
+        self.last_batch_manifest = None
         self.status = tk.StringVar(value='文件单次上限 24 MiB / 1000 个。每台手机同时执行一个任务。')
         ttk.Label(body, textvariable=self.status, wraplength=940).pack(anchor='w')
         root.after(100, self.drain)
@@ -129,12 +134,22 @@ class Console:
             fields.append(('delimiter', '分隔符', '自动', ['自动', ',', ';', '|', '制表符']))
         if kind == 'image' and operation == 'resize':
             fields.append(('width', '最大宽度', '1280', None))
+        if kind == 'ffmpeg' and operation == 'split':
+            fields.append(('segment_seconds', '每段秒数', '60', None))
+        if kind == 'ffmpeg' and operation == 'compress':
+            fields.extend([('preset', '压缩预设', 'balanced', ['fast', 'balanced', 'small']),
+                           ('hardware', '编码器', 'auto', ['auto', 'cpu', 'android'])])
         if kind == 'text' and operation == 'split':
             fields.append(('lines_per_file', '每份行数', '1000', None))
         if kind == 'text' and operation == 'search':
             fields.append(('query', '搜索关键词', '待办', None))
         if kind == 'subtitle' and operation == 'shift':
             fields.append(('offset_seconds', '偏移秒数（负数提前）', '0', None))
+        if kind == 'subtitle' and operation == 'ocr_video':
+            fields.extend([('sample_seconds', '抽帧间隔秒', '2', None),
+                           ('language', 'OCR 语言', 'eng+chi_sim', None)])
+        if kind == 'ocr':
+            fields.append(('language', 'OCR 语言', 'eng+chi_sim', None))
         for key, label, default, choices in fields:
             ttk.Label(self.parameters, text=label).pack(side='left', padx=(0, 4))
             variable = tk.StringVar(value=default)
@@ -147,7 +162,7 @@ class Console:
 
     def task_options(self):
         options = {key: variable.get() for key, variable in self.option_vars.items()}
-        for key in ('width', 'lines_per_file'):
+        for key in ('width', 'lines_per_file', 'segment_seconds', 'sample_seconds'):
             if key in options:
                 options[key] = int(options[key])
         if 'offset_seconds' in options:
@@ -278,10 +293,117 @@ class Console:
         def dispatch():
             return submit_task(self.client, kind, source, target, payload['operation'], payload['options'], payload['prompt'], per_file)
         def done(data):
+            if data.get('manifest'):
+                self.last_batch_manifest = data['manifest']
             self.status.set('已提交：' + data['id'] if 'id' in data else
                             f'已分发 {len(data["jobs"])} 个任务；输入与任务对应清单：{data["manifest"]}')
             self.refresh()
         self.async_call(dispatch, done)
+
+    def download_batch(self):
+        manifest = self.last_batch_manifest
+        if not manifest or not Path(manifest).is_file():
+            self.status.set('本窗口尚无按文件批次清单；请先提交一个按文件分发的任务。')
+            return
+        path = filedialog.asksaveasfilename(defaultextension='.zip', initialfile='batch-results.zip',
+                                            filetypes=[('ZIP', '*.zip')])
+        if path:
+            self.async_call(lambda: save_batch_results(self.client, manifest, path),
+                            lambda result: self.status.set('批次结果已汇总：' + result))
+
+    def workflow_dialog(self):
+        if not self.client:
+            self.status.set('请先启动服务。')
+            return
+        window = tk.Toplevel(self.root)
+        window.title('顺序工作流')
+        window.geometry('780x520')
+        body = ttk.Frame(window, padding=12)
+        body.pack(fill='both', expand=True)
+        source = tk.StringVar(value=self.input.get().strip())
+        ttk.Label(body, text='工作流输入文件或文件夹').pack(anchor='w')
+        source_row = ttk.Frame(body)
+        source_row.pack(fill='x', pady=4)
+        ttk.Entry(source_row, textvariable=source).pack(side='left', fill='x', expand=True)
+        ttk.Button(source_row, text='选文件', command=lambda: source.set(filedialog.askopenfilename() or source.get())).pack(side='left', padx=4)
+        ttk.Button(source_row, text='选文件夹', command=lambda: source.set(filedialog.askdirectory() or source.get())).pack(side='left')
+        form = ttk.Frame(body)
+        form.pack(fill='x', pady=8)
+        kind = tk.StringVar(value='organize')
+        operation = tk.StringVar()
+        options = tk.StringVar(value='{}')
+        prompt = tk.StringVar(value='请阅读输入文档，生成中文摘要和待办事项。')
+        kinds = [f'{name} · {spec["label"]}' for name, spec in CATALOG.items()]
+        kind_box = ttk.Combobox(form, textvariable=kind, values=kinds, state='readonly', width=27)
+        kind_box.pack(side='left', padx=(0, 5))
+        operation_box = ttk.Combobox(form, textvariable=operation, state='readonly', width=18)
+        operation_box.pack(side='left', padx=5)
+        ttk.Entry(form, textvariable=options, width=24).pack(side='left', padx=5)
+        ttk.Entry(form, textvariable=prompt, width=30).pack(side='left', padx=5)
+        steps = []
+        listing = tk.Listbox(body, height=12)
+        listing.pack(fill='both', expand=True, pady=5)
+        def selected_kind():
+            label = kind.get()
+            return label.split(' · ', 1)[0] if ' · ' in label else label
+        def update_ops(_event=None):
+            spec = CATALOG[selected_kind()]
+            operation_box['values'] = spec['operations']
+            operation.set(next(iter(spec['operations']), ''))
+        def add_step():
+            task_kind = selected_kind()
+            try:
+                params = json.loads(options.get())
+                if not isinstance(params, dict):
+                    raise ValueError('参数必须是 JSON 对象')
+                validate_task(task_kind, {'operation': operation.get(), 'options': params})
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                messagebox.showerror('步骤参数错误', str(exc), parent=window)
+                return
+            step = {'kind': task_kind, 'operation': operation.get() or None, 'options': params}
+            if task_kind == 'agent':
+                step['prompt'] = prompt.get().strip()
+            steps.append(step)
+            listing.insert('end', f'{len(steps)}. {task_kind} · {step["operation"] or "默认"} · {params}')
+        def remove_step():
+            selected = listing.curselection()
+            if selected:
+                index = selected[0]
+                listing.delete(index)
+                steps.pop(index)
+                for row, step in enumerate(steps, 1):
+                    listing.delete(row - 1)
+                    listing.insert(row - 1, f'{row}. {step["kind"]} · {step["operation"] or "默认"} · {step["options"]}')
+        def start_workflow():
+            if not steps:
+                self.status.set('请先添加工作流步骤。')
+                return
+            try:
+                for step in steps:
+                    validate_task(step['kind'], step)
+                if source.get() and not Path(source.get()).exists():
+                    raise ValueError('工作流输入不存在')
+            except (ValueError, TypeError) as exc:
+                messagebox.showerror('工作流无法启动', str(exc), parent=window)
+                return
+            selected_target = self.names.get(self.target.get(), '')
+            self.status.set('工作流已启动；各步骤会依次排入任务队列…')
+            snapshot = list(steps)
+            window.destroy()
+            self.async_call(lambda: run_workflow(self.client, source.get() or None, snapshot,
+                                                 selected_target, on_progress=lambda i, n, state:
+                                                 self.events.put((lambda *_: self.status.set(
+                                                     f'工作流步骤 {i}/{n}：{state}'), None, None)),
+                                                 dependency_mode=True),
+                            lambda result: self.status.set(f'工作流{("完成" if result["state"] == "done" else "失败")}：{result["manifest"]}'))
+        kind_box.bind('<<ComboboxSelected>>', update_ops)
+        update_ops()
+        buttons = ttk.Frame(body)
+        buttons.pack(fill='x', pady=6)
+        ttk.Button(buttons, text='添加步骤', command=add_step).pack(side='left')
+        ttk.Button(buttons, text='移除所选', command=remove_step).pack(side='left', padx=5)
+        ttk.Button(buttons, text='运行工作流', command=start_workflow).pack(side='right')
+        ttk.Label(body, text='参数填写 JSON 对象，例如 {"segment_seconds": 30}；输入超限或失败会保留本地步骤结果。').pack(anchor='w')
 
     def details(self):
         selection = self.jobs.selection()
