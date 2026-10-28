@@ -152,6 +152,7 @@ public class MainActivity extends Activity {
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             return insets;
         });
+        if (value(server).isEmpty()) handler.postDelayed(this::discoverComputer, 300);
     }
 
     private int dp(float value) { return (int)(value * getResources().getDisplayMetrics().density + 0.5f); }
@@ -391,5 +392,5 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume() { super.onResume(); handler.post(refresh); }
     @Override protected void onPause() { handler.removeCallbacks(refresh); super.onPause(); }
-    @Override protected void onDestroy() { stopDiscovery(); executor.shutdownNow(); super.onDestroy(); }
+    @Override protected void onDestroy() { handler.removeCallbacksAndMessages(null); stopDiscovery(); executor.shutdownNow(); super.onDestroy(); }
 }
