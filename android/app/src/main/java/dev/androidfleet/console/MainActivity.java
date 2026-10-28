@@ -142,7 +142,7 @@ public class MainActivity extends Activity {
         discovery = new NsdManager.DiscoveryListener() {
             @Override public void onDiscoveryStarted(String type) { handler.post(() -> status.setText("正在通过 mDNS 查找 PocketFleet 电脑服务…")); }
             @Override public void onServiceFound(NsdServiceInfo service) {
-                if (!"_pocketfleet._tcp.".equals(service.getServiceType())) return;
+                if (service.getServiceType() == null || !service.getServiceType().toLowerCase().startsWith("_pocketfleet._tcp")) return;
                 nsd.resolveService(service, new NsdManager.ResolveListener() {
                     @Override public void onResolveFailed(NsdServiceInfo item, int error) { }
                     @Override public void onServiceResolved(NsdServiceInfo item) {
@@ -161,7 +161,7 @@ public class MainActivity extends Activity {
             @Override public void onStopDiscoveryFailed(String type, int error) { }
         };
         nsd.discoverServices("_pocketfleet._tcp.", NsdManager.PROTOCOL_DNS_SD, discovery);
-        handler.postDelayed(() -> { if (discovery != null) { stopDiscovery(); status.setText("暂未发现电脑。确认管理端已启动、同一局域网并允许 mDNS。也可填写电脑名.local。 "); } }, 12000);
+        handler.postDelayed(() -> { if (discovery != null) { stopDiscovery(); status.setText("暂未发现电脑。请让 Windows 防火墙允许管理端通过专用网络，并确认路由器未隔离设备；也可填写电脑名.local。 "); } }, 20000);
     }
     private void stopDiscovery() {
         if (nsd != null && discovery != null) try { nsd.stopServiceDiscovery(discovery); } catch (Exception ignored) { }
