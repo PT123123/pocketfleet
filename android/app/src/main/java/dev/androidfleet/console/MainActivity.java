@@ -9,6 +9,10 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.view.Gravity;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.graphics.Color;
@@ -20,6 +24,7 @@ import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -35,6 +40,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
+    private static final int BG = Color.rgb(8, 13, 24);
+    private static final int CARD = Color.rgb(17, 26, 42);
+    private static final int FIELD = Color.rgb(11, 19, 33);
+    private static final int ACCENT = Color.rgb(96, 165, 250);
+    private static final int TEXT = Color.rgb(241, 245, 249);
+    private static final int MUTED = Color.rgb(148, 163, 184);
     private static final String PERMISSION = "com.termux.permission.RUN_COMMAND";
     private static final String SETUP = "pkg update && pkg install python ffmpeg poppler tesseract tesseract-data-eng tesseract-data-chi_sim -y\nmkdir -p ~/.termux\ngrep -q '^allow-external-apps=true$' ~/.termux/termux.properties 2>/dev/null || printf '\\nallow-external-apps=true\\n' >> ~/.termux/termux.properties\ntermux-reload-settings\n";
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -52,52 +63,88 @@ public class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().setStatusBarColor(Color.rgb(11, 17, 32));
-        getWindow().setNavigationBarColor(Color.rgb(11, 17, 32));
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
         prefs = getSharedPreferences("fleet", MODE_PRIVATE);
         deviceId = prefs.getString("id", UUID.randomUUID().toString());
         prefs.edit().putString("id", deviceId).apply();
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        scroll.setBackgroundColor(BG);
+        FrameLayout page = new FrameLayout(this);
+        scroll.addView(page, new ScrollView.LayoutParams(-1, -2));
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(28, 24, 28, 36);
-        body.setBackgroundColor(Color.rgb(11, 17, 32));
-        scroll.addView(body);
-        text(body, "POCKETFLEET / MOBILE WORKERS", 12, Color.rgb(96, 165, 250));
-        TextView title = text(body, "PocketFleet", 30, Color.rgb(241, 245, 249));
+        body.setPadding(0, dp(24), 0, dp(36));
+        int contentWidth = Math.min(dp(720), getResources().getDisplayMetrics().widthPixels - dp(36));
+        FrameLayout.LayoutParams bodyParams = new FrameLayout.LayoutParams(contentWidth, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        page.addView(body, bodyParams);
+
+        LinearLayout hero = card(body, true);
+        TextView eyebrow = text(hero, "POCKETFLEET  /  MOBILE WORKERS", 11, ACCENT);
+        eyebrow.setTypeface(null, Typeface.BOLD);
+        TextView title = text(hero, "PocketFleet", 31, TEXT);
         title.setTypeface(null, Typeface.BOLD);
-        text(body, "把闲置手机变成你的 Python 工作节点", 15, Color.rgb(203, 213, 225));
-        status = text(body, "尚未检查连接", 16, Color.rgb(96, 165, 250));
-        text(body, "01  连接电脑", 19, Color.rgb(241, 245, 249));
-        server = field(body, "电脑 mDNS 地址，例如 http://my-pc.local:8765", "server", false);
-        button(body, "自动发现电脑（mDNS）", v -> discoverComputer());
-        token = field(body, "配对令牌（电脑允许无令牌时可留空）", "token", true);
-        name = field(body, "设备名称", "name", false);
+        text(hero, "把闲置手机变成你的 Python 工作节点", 15, Color.rgb(194, 205, 221));
+        LinearLayout statusPill = new LinearLayout(this);
+        statusPill.setGravity(Gravity.CENTER_VERTICAL);
+        statusPill.setPadding(dp(12), dp(5), dp(14), dp(5));
+        statusPill.setBackground(rounded(Color.rgb(22, 38, 58), 99, 0, 0));
+        TextView dot = inlineText(statusPill, "●", 10, ACCENT);
+        dot.setPadding(0, 0, dp(8), 0);
+        status = inlineText(statusPill, "尚未检查连接", 13, Color.rgb(191, 219, 254));
+        status.setPadding(0, dp(1), 0, dp(1));
+        LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(-2, -2);
+        pillParams.topMargin = dp(18);
+        hero.addView(statusPill, pillParams);
+
+        LinearLayout connection = card(body, false);
+        section(connection, "01", "连接电脑", "同一局域网下自动查找，或填写电脑的 mDNS 地址。", true);
+        server = field(connection, "电脑地址", "自动发现后会填入，例如 http://192.168.x.x:8765", "server", false);
+        button(connection, "搜索电脑 · mDNS", true, false, v -> discoverComputer());
+        token = field(connection, "配对令牌 · 可选", "电脑开启无令牌连接时留空", "token", true);
+        name = field(connection, "设备名称", "方便在电脑列表中识别这台设备", "name", false);
         if (name.getText().length() == 0) name.setText(android.os.Build.MODEL);
-        text(body, "设备 ID：" + deviceId, 12, Color.rgb(148, 163, 184));
-        button(body, "保存配置 · 检查连接", v -> { if (save()) checkStatus(); });
-        text(body, "02  准备运行环境（首次一次）", 19, Color.rgb(241, 245, 249));
-        text(body, "安装官方 Termux（F-Droid / 官方 GitHub 版），打开它完成初始化。复制下面的准备命令，在 Termux 中粘贴执行。完成后返回这里授权并启动。", 14, Color.rgb(203, 213, 225));
-        button(body, "复制 Termux 准备命令", v -> {
+        TextView id = text(connection, "设备 ID  ·  " + deviceId, 11, MUTED);
+        id.setPadding(0, dp(8), 0, 0);
+        button(connection, "保存并检查连接", false, false, v -> { if (save()) checkStatus(); });
+
+        LinearLayout setup = card(body, false);
+        section(setup, "02", "准备运行环境", "首次使用需要安装并初始化 Termux。", false);
+        text(setup, "复制准备命令，在 Termux 中粘贴运行。完成后回来授权并启动节点。", 13, Color.rgb(194, 205, 221));
+        button(setup, "复制 Termux 准备命令", true, false, v -> {
             ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Termux setup", SETUP));
             status.setText("已复制。请打开 Termux，长按粘贴执行，等待安装完成。");
         });
-        button(body, "打开 Termux", v -> {
+        LinearLayout setupActions = new LinearLayout(this);
+        setupActions.setOrientation(LinearLayout.HORIZONTAL);
+        button(setupActions, "打开 Termux", false, false, v -> {
             Intent launch = getPackageManager().getLaunchIntentForPackage("com.termux");
             if (launch == null) status.setText("请先安装 Termux，详见项目 README。");
             else startActivity(launch);
         });
-        button(body, "授权 Termux 执行权限", v -> requestPermissions(new String[]{PERMISSION}, 1));
-        text(body, "03  Agent 模型（可选）", 19, Color.rgb(241, 245, 249));
-        text(body, "文档分类和 ffmpeg 无需填写。Agent 使用支持工具调用的 Chat Completions 接口；文档内容会发往你填写的模型服务。", 14, Color.rgb(203, 213, 225));
-        modelUrl = field(body, "API 基础地址，例如 https://api.openai.com/v1", "modelUrl", false);
-        model = field(body, "模型名称", "model", false);
-        key = field(body, "API Key（仅存手机私有目录）", "key", true);
-        button(body, "启动节点", v -> startWorker());
-        button(body, "停止节点", v -> stopWorker());
-        text(body, "启动后状态最多约 10 秒刷新。请保持 Termux 运行，并在系统中允许后台运行、关闭电池优化。修改配置后先停止再启动。", 13, Color.rgb(203, 213, 225));
-        text(body, "仅在可信局域网或 USB 隧道使用 HTTP。每台手机同时执行 1 个任务；结果由电脑端下载。", 13, Color.rgb(148, 163, 184));
+        button(setupActions, "授权执行", false, false, v -> requestPermissions(new String[]{PERMISSION}, 1));
+        setup.addView(setupActions, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout agent = card(body, false);
+        section(agent, "03", "Agent 模型", "可选配置。普通文件整理和媒体任务无需填写。", false);
+        text(agent, "使用支持工具调用的 Chat Completions 接口。Agent 任务文档会发送到你配置的模型服务。", 13, Color.rgb(194, 205, 221));
+        modelUrl = field(agent, "API 基础地址", "例如 https://api.openai.com/v1", "modelUrl", false);
+        model = field(agent, "模型名称", "填写服务商提供的模型 ID", "model", false);
+        key = field(agent, "API Key", "仅保存在手机私有目录", "key", true);
+
+        LinearLayout actions = card(body, false);
+        text(actions, "节点控制", 16, TEXT).setTypeface(null, Typeface.BOLD);
+        LinearLayout workerActions = new LinearLayout(this);
+        workerActions.setOrientation(LinearLayout.HORIZONTAL);
+        button(workerActions, "启动节点", true, false, v -> startWorker());
+        button(workerActions, "停止", false, true, v -> stopWorker());
+        actions.addView(workerActions, new LinearLayout.LayoutParams(-1, -2));
+        text(actions, "状态约每 10 秒刷新。请允许 Termux 后台运行并关闭电池优化。修改配置后先停止，再重新启动。", 12, MUTED);
+        TextView privacy = text(body, "仅在可信局域网或 USB 隧道使用 HTTP。每台手机同时执行 1 个任务，结果由电脑端下载。", 11, MUTED);
+        privacy.setGravity(Gravity.CENTER);
+        privacy.setPadding(dp(12), dp(4), dp(12), dp(4));
         setContentView(scroll);
         // Keep controls clear of status/navigation bars on Android 15+.
         scroll.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -107,22 +154,111 @@ public class MainActivity extends Activity {
         });
     }
 
+    private int dp(float value) { return (int)(value * getResources().getDisplayMetrics().density + 0.5f); }
+    private GradientDrawable rounded(int color, int radius, int strokeColor, int strokeWidth) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(dp(radius));
+        if (strokeWidth > 0) shape.setStroke(dp(strokeWidth), strokeColor);
+        return shape;
+    }
+    private LinearLayout card(LinearLayout parent, boolean hero) {
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(LinearLayout.VERTICAL);
+        view.setPadding(dp(20), dp(18), dp(20), dp(18));
+        if (hero) {
+            GradientDrawable gradient = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[]{Color.rgb(20, 43, 72), Color.rgb(17, 26, 42)});
+            gradient.setCornerRadius(dp(24));
+            gradient.setStroke(dp(1), Color.rgb(37, 62, 92));
+            view.setBackground(gradient);
+        } else {
+            view.setBackground(rounded(CARD, 20, Color.rgb(31, 43, 62), 1));
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(14);
+        parent.addView(view, params);
+        return view;
+    }
+    private void section(LinearLayout parent, String number, String title, String description, boolean firstFieldSoon) {
+        LinearLayout heading = new LinearLayout(this);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        TextView badge = new TextView(this);
+        badge.setText(number);
+        badge.setTextSize(11);
+        badge.setTextColor(ACCENT);
+        badge.setIncludeFontPadding(false);
+        badge.setTypeface(null, Typeface.BOLD);
+        badge.setGravity(Gravity.CENTER);
+        badge.setBackground(rounded(Color.rgb(27, 49, 75), 9, 0, 0));
+        badge.setPadding(dp(8), dp(5), dp(8), dp(5));
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        copy.setPadding(dp(12), 0, 0, 0);
+        TextView headingText = text(copy, title, 17, TEXT);
+        headingText.setTypeface(null, Typeface.BOLD);
+        TextView sub = text(copy, description, 12, MUTED);
+        sub.setPadding(0, dp(2), 0, 0);
+        heading.addView(badge, new LinearLayout.LayoutParams(-2, -2));
+        heading.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(firstFieldSoon ? 14 : 10);
+        parent.addView(heading, params);
+    }
     private TextView text(LinearLayout body, String value, int size, int color) {
         TextView view = new TextView(this);
         view.setText(value); view.setTextSize(size); view.setTextColor(color);
-        view.setPadding(0, 12, 0, 12); body.addView(view); return view;
+        view.setIncludeFontPadding(false);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(5);
+        body.addView(view, params);
+        return view;
     }
-    private EditText field(LinearLayout body, String hint, String pref, boolean secret) {
+    private TextView inlineText(LinearLayout body, String value, int size, int color) {
+        TextView view = new TextView(this);
+        view.setText(value); view.setTextSize(size); view.setTextColor(color);
+        view.setIncludeFontPadding(false);
+        body.addView(view, new LinearLayout.LayoutParams(-2, -2));
+        return view;
+    }
+    private EditText field(LinearLayout body, String label, String hint, String pref, boolean secret) {
+        TextView labelView = text(body, label, 12, Color.rgb(203, 213, 225));
+        labelView.setTypeface(null, Typeface.BOLD);
+        labelView.setPadding(dp(2), dp(7), 0, dp(3));
         EditText view = new EditText(this);
         view.setHint(hint); view.setTextSize(14); view.setSingleLine(true);
         view.setInputType(InputType.TYPE_CLASS_TEXT | (secret ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD));
         view.setText(prefs.getString(pref, ""));
-        view.setTextColor(Color.rgb(241, 245, 249)); view.setHintTextColor(Color.rgb(148, 163, 184));
-        body.addView(view); return view;
+        view.setTextColor(TEXT); view.setHintTextColor(Color.rgb(104, 120, 141));
+        view.setPadding(dp(14), 0, dp(14), 0);
+        view.setBackground(rounded(FIELD, 12, Color.rgb(43, 58, 80), 1));
+        view.setMinHeight(dp(52));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = dp(6);
+        body.addView(view, params);
+        return view;
     }
-    private void button(LinearLayout body, String label, View.OnClickListener listener) {
-        Button view = new Button(this); view.setText(label); view.setAllCaps(false);
-        view.setOnClickListener(listener); body.addView(view);
+    private void button(LinearLayout body, String label, boolean primary, boolean danger, View.OnClickListener listener) {
+        Button view = new Button(this);
+        view.setText(label);
+        view.setAllCaps(false);
+        view.setTextSize(14);
+        view.setTypeface(null, Typeface.BOLD);
+        view.setTextColor(danger ? Color.rgb(252, 165, 165) : (primary ? Color.rgb(7, 17, 31) : TEXT));
+        view.setMinHeight(dp(50));
+        view.setPadding(dp(14), 0, dp(14), 0);
+        GradientDrawable shape = rounded(primary ? ACCENT : (danger ? Color.rgb(45, 26, 34) : Color.rgb(25, 37, 55)),
+                14, primary ? 0 : (danger ? Color.rgb(115, 53, 62) : Color.rgb(48, 66, 91)), primary ? 0 : 1);
+        view.setBackground(new RippleDrawable(ColorStateList.valueOf(Color.rgb(122, 177, 235)), shape, null));
+        view.setElevation(0);
+        view.setOnClickListener(listener);
+        boolean horizontal = body.getOrientation() == LinearLayout.HORIZONTAL;
+        LinearLayout.LayoutParams params = horizontal
+                ? new LinearLayout.LayoutParams(0, -2, 1)
+                : new LinearLayout.LayoutParams(-1, -2);
+        if (horizontal) params.setMargins(dp(4), dp(5), dp(4), dp(5));
+        else { params.topMargin = dp(8); params.bottomMargin = dp(4); }
+        body.addView(view, params);
     }
     private String value(EditText field) { return field.getText().toString().trim(); }
     private boolean save() {
