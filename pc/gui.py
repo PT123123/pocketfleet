@@ -180,7 +180,7 @@ class Console:
 
     def build_dialog(self):
         window = tk.Toplevel(self.root)
-        window.title('本机编译 · C++ / Rust / Android / Windows')
+        window.title('本机编译 · C++ / Rust / Flutter / Tauri / Android / Windows')
         window.geometry('900x650')
         window.minsize(700, 500)
         body = ttk.Frame(window, padding=14)
@@ -193,7 +193,7 @@ class Console:
         active_run = {'value': None}
         events = queue.Queue()
 
-        ttk.Label(body, text='项目目录（根目录需有 CMakeLists.txt、Cargo.toml、Gradle wrapper 或 Visual Studio 工程）').pack(anchor='w')
+        ttk.Label(body, text='项目目录（根目录需有 CMakeLists.txt、Cargo.toml、pubspec.yaml、Tauri、Gradle wrapper 或 Visual Studio 工程）').pack(anchor='w')
         row = ttk.Frame(body)
         row.pack(fill='x', pady=(3, 9))
         ttk.Entry(row, textvariable=project).pack(side='left', fill='x', expand=True)
@@ -203,7 +203,7 @@ class Console:
         settings.pack(fill='x', pady=2)
         ttk.Label(settings, text='项目类型').pack(side='left')
         language_box = ttk.Combobox(settings, textvariable=language,
-                     values=['自动识别', 'C++ / CMake', 'Rust / Cargo', 'Android / Gradle', 'Windows / MSBuild'],
+                     values=['自动识别', 'C++ / CMake', 'Rust / Cargo', 'Flutter / Dart', 'Tauri / Rust + Web', 'Android / Gradle', 'Windows / MSBuild'],
                      state='readonly', width=20)
         language_box.pack(side='left', padx=(5, 16))
         ttk.Label(settings, text='目标').pack(side='left')
@@ -245,11 +245,14 @@ class Console:
 
         def chosen_language():
             return {'自动识别': 'auto', 'C++ / CMake': 'cpp', 'Rust / Cargo': 'rust',
+                    'Flutter / Dart': 'flutter',
+                    'Tauri / Rust + Web': 'tauri',
                     'Android / Gradle': 'gradle', 'Windows / MSBuild': 'msbuild'}[language.get()]
 
         def chosen_target():
             return {'Windows x64': 'windows-x64', 'Android arm64-v8a': 'android-arm64',
-                    'Android Debug APK': 'android-apk'}[target.get()]
+                    'Android Debug APK': 'android-apk', 'Android Flutter Debug APK': 'android-flutter-apk',
+                    'Android Tauri APK': 'android-tauri-apk'}[target.get()]
 
         def update_target_choices(*_args):
             selected = chosen_language()
@@ -258,14 +261,33 @@ class Console:
                     selected = detect_language(project.get().strip(), 'auto')
                 except BuildError:
                     pass
-            allowed = ['Android Debug APK'] if selected == 'gradle' else (
-                ['Windows x64'] if selected == 'msbuild' else ['Windows x64', 'Android arm64-v8a'])
+            if selected == 'flutter':
+                root = Path(project.get().strip()) if project.get().strip() else None
+                allowed = []
+                if root and (root / 'android').is_dir():
+                    allowed.append('Android Flutter Debug APK')
+                if root and (root / 'windows').is_dir():
+                    allowed.append('Windows x64')
+                if not allowed:
+                    allowed = ['Android Flutter Debug APK', 'Windows x64']
+            elif selected == 'tauri':
+                root = Path(project.get().strip()) if project.get().strip() else None
+                allowed = ['Windows x64']
+                if root and (root / 'src-tauri' / 'gen' / 'android').is_dir():
+                    allowed.append('Android Tauri APK')
+            else:
+                allowed = ['Android Debug APK'] if selected == 'gradle' else (
+                    ['Windows x64'] if selected == 'msbuild' else ['Windows x64', 'Android arm64-v8a'])
             target_box['values'] = allowed
             if target.get() not in allowed:
                 target.set(allowed[0])
             offline_box.configure(state='disabled' if selected == 'msbuild' else 'normal')
             if selected == 'gradle':
                 status.set('Android Gradle 工程将构建 assembleDebug APK；需 Java 17+ 与 Android SDK。')
+            elif selected == 'flutter':
+                status.set('Flutter 支持 Android arm64 Debug APK 或 Windows x64 Release；目标依项目平台目录决定。')
+            elif selected == 'tauri':
+                status.set('Tauri 安装前端依赖后构建 Windows 安装包或已初始化的 Android APK。')
             elif selected == 'msbuild':
                 offline.set(False)
                 status.set('Visual Studio solution/project 将用 MSBuild 构建 Windows x64 Release。')
@@ -284,7 +306,7 @@ class Console:
             def inspect():
                 try:
                     resolved = detect_language(source, requested)
-                    facts = check_toolchains(resolved, build_target)
+                    facts = check_toolchains(resolved, build_target, source)
                     events.put(('check', f'可构建：{resolved} → {build_target}\n工具链：' + json.dumps(facts, ensure_ascii=False, indent=2), None))
                 except Exception as exc:
                     events.put(('check', None, str(exc)))
@@ -302,7 +324,7 @@ class Console:
                 messagebox.showerror('结果目录无效', '请选择结果保存目录。', parent=window)
                 return
             if not messagebox.askyesno('确认执行本地构建',
-                    'CMakeLists.txt、Cargo build.rs、Gradle 插件、MSBuild targets 和依赖可能执行项目代码。只对你信任的项目继续。\n\n现在开始构建？',
+                    'CMakeLists.txt、Cargo build.rs、Gradle 插件、Flutter/Tauri packages、Tauri beforeBuildCommand、MSBuild targets 和依赖可能执行项目代码。只对你信任的项目继续。\n\n现在开始构建？',
                     parent=window):
                 return
             run = BuildRun()

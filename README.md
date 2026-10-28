@@ -10,14 +10,14 @@
 
 - `pocketfleet-debug.apk`：在仓库 Releases 页面下载，或本地构建到 `dist/`。安装包不放进 Git 源码历史。
 - `启动管理端.cmd`：Windows 图形管理窗口，含设备列表、任务提交和结果下载。
-- Windows 管理端另含本机编译窗口，支持 CMake/Cargo（Windows x64、Android `arm64-v8a`）、Gradle Android Debug APK 与 Visual Studio MSBuild（Windows x64）；需自行安装对应工具链。
+- Windows 管理端另含本机编译窗口，支持 CMake/Cargo（Windows x64、Android `arm64-v8a`）、Gradle Android Debug APK、Flutter（Android arm64 Debug APK / Windows Release）、Tauri（Android APK / Windows installer）与 Visual Studio MSBuild（Windows x64）；需自行安装对应工具链。
 - `android/`：安卓原生 Java 应用源码及 Gradle Wrapper。
 - `worker/worker.py`：APK 内附的 Python 执行节点，无 pip 依赖。
 - `worker/tasks.py`：新增任务实现、共享任务目录、参数校验与能力识别；支持 XLSX 转换、扫描件 OCR、视频字幕 OCR。
 - `pc/`：Python 管理服务、桌面窗口及命令行工具，无 pip 依赖。
 - `docs/使用指南.md`：从安装、配对到任务执行的完整步骤，含 USB 连接方案。
 - `docs/功能与后续方向.md`：安卓能跑什么、当前支持范围及后续扩展方向。
-- `docs/编译任务需求.md`：本机 CMake/Cargo/Gradle/MSBuild 构建范围、工具链和限制。
+- `docs/编译任务需求.md`：本机 CMake/Cargo/Flutter/Tauri/Gradle/MSBuild 构建范围、工具链和限制。
 - `docs/开发说明.md`：通信协议、构建方法、数据位置与测试说明。
 
 ## 第一次跑起来

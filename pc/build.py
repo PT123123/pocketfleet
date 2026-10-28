@@ -1,4 +1,4 @@
-"""Local C++ / Rust builds on the Windows coordinator (no remote worker execution)."""
+"""Local native and application builds on the Windows coordinator."""
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -14,8 +14,8 @@ import time
 import uuid
 
 
-IGNORE_DIRS = {'.git', '.idea', '.gradle', '.vs', '__pycache__', 'node_modules', 'target', 'build', 'out'}
-IGNORE_FILES = {'local.properties'}
+IGNORE_DIRS = {'.git', '.idea', '.gradle', '.vs', '.dart_tool', '__pycache__', 'node_modules', 'target', 'build', 'out'}
+IGNORE_FILES = {'local.properties', '.npmrc', '.yarnrc.yml'}
 MAX_SOURCE_BYTES = 512 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024 * 1024
 MAX_WORK_BYTES = 2 * 1024 * 1024 * 1024
@@ -54,6 +54,10 @@ def detect_language(project, requested='auto'):
     markers = {
         'cpp': (project / 'CMakeLists.txt').is_file(),
         'rust': (project / 'Cargo.toml').is_file(),
+        'flutter': (project / 'pubspec.yaml').is_file(),
+        'tauri': (project / 'package.json').is_file() and
+                 any((project / 'src-tauri' / name).is_file()
+                     for name in ('tauri.conf.json', 'tauri.conf.json5', 'tauri.conf.jsonc')),
         'gradle': ((project / 'settings.gradle').is_file() or
                    (project / 'settings.gradle.kts').is_file() or
                    (project / 'build.gradle').is_file() or
@@ -68,10 +72,12 @@ def detect_language(project, requested='auto'):
             return detected[0]
         if len(detected) > 1:
             raise BuildError('项目包含多种构建入口，请在“项目类型”中明确选择。')
-        raise BuildError('未找到 CMakeLists.txt、Cargo.toml、Gradle wrapper 或 Visual Studio 工程文件。')
+        raise BuildError('未找到 CMakeLists.txt、Cargo.toml、pubspec.yaml、Tauri、Gradle wrapper 或 Visual Studio 工程文件。')
     if requested in markers and markers[requested]:
         return requested
     expected = {'cpp': 'CMakeLists.txt', 'rust': 'Cargo.toml',
+                'flutter': 'pubspec.yaml',
+                'tauri': 'package.json 与 src-tauri/tauri.conf.json',
                 'gradle': 'settings.gradle(.kts) 与 gradlew',
                 'msbuild': '*.sln、*.slnx、*.vcxproj 或 *.csproj'}.get(requested, '已支持的工程文件')
     raise BuildError(f'所选项目类型需要根目录文件 {expected}。')
@@ -112,6 +118,42 @@ def _visual_studio():
         return None
 
 
+def _tool_command(executable, args):
+    executable = str(executable)
+    if os.name == 'nt' and Path(executable).suffix.lower() in ('.bat', '.cmd'):
+        command = 'call ' + subprocess.list2cmdline([executable, *args])
+        return ['cmd.exe', '/d', '/s', '/c', command]
+    return [executable, *args]
+
+
+def _package_manager(project):
+    project = Path(project)
+    package = {}
+    try:
+        package = json.loads((project / 'package.json').read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        pass
+    declared = str(package.get('packageManager', '')).split('@', 1)[0].lower()
+    if declared in ('pnpm', 'npm', 'yarn'):
+        manager = declared
+    elif (project / 'pnpm-lock.yaml').is_file():
+        manager = 'pnpm'
+    elif (project / 'yarn.lock').is_file():
+        manager = 'yarn'
+    else:
+        manager = None
+        config = project / 'src-tauri' / 'tauri.conf.json'
+        try:
+            before_build = json.loads(config.read_text(encoding='utf-8')).get('build', {}).get('beforeBuildCommand', '')
+            configured = re.match(r'\s*(pnpm|npm|yarn)(?:\s|$)', before_build)
+            if configured:
+                manager = configured.group(1)
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
+        manager = manager or 'npm'
+    return manager, shutil.which(manager)
+
+
 def _android_sdk_root():
     candidates = [os.environ.get('ANDROID_SDK_ROOT'), os.environ.get('ANDROID_HOME')]
     local = os.environ.get('LOCALAPPDATA')
@@ -138,12 +180,14 @@ def _android_sdk():
     return None
 
 
-def check_toolchains(language, target):
+def check_toolchains(language, target, project=None):
     """Return a list of usable toolchain facts or raise a concise setup error."""
     missing = []
     cmake = shutil.which('cmake')
     cargo = shutil.which('cargo')
     rustc = shutil.which('rustc')
+    flutter = shutil.which('flutter')
+    node = shutil.which('node')
     vs = _visual_studio()
     android = _android_sdk()
     ninja = shutil.which('ninja')
@@ -151,6 +195,8 @@ def check_toolchains(language, target):
     sdk_root = _android_sdk_root()
     if language == 'gradle' and target != 'android-apk':
         missing.append('Gradle Android 工程必须选择 Android APK 目标。')
+    if language == 'tauri' and target not in ('windows-x64', 'android-tauri-apk'):
+        missing.append('Tauri 目标仅支持 Windows x64 或 Android APK。')
     if language == 'msbuild' and target != 'windows-x64':
         missing.append('Visual Studio 工程的目标必须选 Windows x64。')
     if language == 'cpp' and not cmake:
@@ -160,13 +206,32 @@ def check_toolchains(language, target):
             missing.append('Android Gradle 构建需要 Java；请安装 JDK 17+ 并加入 PATH。')
         if not _android_sdk_root():
             missing.append('未找到 Android SDK；请设置 ANDROID_SDK_ROOT 或安装到默认 SDK 目录。')
+    if language == 'flutter' and not flutter:
+        missing.append('未找到 Flutter SDK；请安装 Flutter 并将 flutter\bin 加入 PATH。')
+    if language == 'flutter' and target not in ('android-flutter-apk', 'windows-x64'):
+        missing.append('Flutter 目标仅支持 Android APK 或 Windows x64。')
+    if language == 'flutter' and target == 'android-flutter-apk' and not java:
+        missing.append('Flutter Android 构建需要 Java 17+。')
+    if language == 'tauri':
+        if not node:
+            missing.append('Tauri 构建需要 Node.js，并通过 npm/pnpm/yarn 安装前端与 Tauri CLI。')
+        manager, manager_path = _package_manager(project) if project else (None, None)
+        if not manager_path:
+            missing.append(f'Tauri 项目需要可用的 {manager or "npm"} 命令。')
+        if not cargo:
+            missing.append('Tauri 构建需要 Rust/Cargo。')
+        if target == 'android-tauri-apk':
+            if not java:
+                missing.append('Tauri Android 构建需要 Java 17+。')
+            if not sdk_root or not android:
+                missing.append('Tauri Android 构建需要 Android SDK 与 NDK。')
     if language == 'msbuild' and (not vs or not vs.get('msbuild')):
         missing.append('未找到 Visual Studio MSBuild；请安装 Visual Studio Build Tools 与 MSVC。')
     if language == 'rust' and (not cargo or not rustc):
         missing.append('未找到 rustup/Cargo/rustc；请安装 Rust stable 并加入 PATH。')
     if target == 'windows-x64' and not vs:
         missing.append('未找到带 x64 C++ 工具的 Visual Studio Build Tools（MSVC）。')
-    if target == 'windows-x64' and language == 'rust' and shutil.which('rustup'):
+    if target == 'windows-x64' and language in ('rust', 'tauri') and shutil.which('rustup'):
         try:
             installed = subprocess.run(['rustup', 'target', 'list', '--installed'],
                                        capture_output=True, text=True, timeout=15).stdout.split()
@@ -190,9 +255,30 @@ def check_toolchains(language, target):
                         missing.append('缺少 Rust target aarch64-linux-android；运行 rustup target add aarch64-linux-android。')
                 except (OSError, subprocess.SubprocessError):
                     missing.append('无法读取 rustup target 列表。')
+    if (target in ('android-flutter-apk', 'android-tauri-apk') or
+            (target == 'android-arm64' and language in ('cpp', 'rust'))):
+        if not sdk_root:
+            missing.append('未找到 Android SDK；请设置 ANDROID_SDK_ROOT 或安装到默认 SDK 目录。')
+        if language == 'flutter' and not android:
+            missing.append('Flutter Android 构建需要 Android NDK；请通过 Android SDK Manager 安装 NDK。')
+        if language == 'tauri' and not android:
+            missing.append('Tauri Android 构建需要 Android NDK；请通过 Android SDK Manager 安装 NDK。')
+        if language == 'tauri' and not shutil.which('rustup'):
+            missing.append('Tauri Android 构建需要 rustup 管理 Android Rust target。')
+        if language == 'tauri' and shutil.which('rustup'):
+            try:
+                installed = subprocess.run(['rustup', 'target', 'list', '--installed'],
+                                           capture_output=True, text=True, timeout=15).stdout.split()
+                if 'aarch64-linux-android' not in installed:
+                    missing.append('缺少 Rust target aarch64-linux-android；运行 rustup target add aarch64-linux-android。')
+            except (OSError, subprocess.SubprocessError):
+                missing.append('无法读取 rustup target 列表。')
     if missing:
         raise BuildError('\n'.join(missing))
     facts = {'language': language, 'target': target, 'cmake': cmake, 'cargo': cargo, 'rustc': rustc,
+             'flutter': flutter, 'node': node,
+             'package_manager': _package_manager(project)[0] if language == 'tauri' and project else None,
+             'package_manager_path': _package_manager(project)[1] if language == 'tauri' and project else None,
              'visual_studio': str(vs['root']) if vs else None,
              'visual_studio_year': vs['year'] if vs else None,
              'visual_studio_major': vs['major'] if vs else None,
@@ -316,19 +402,23 @@ def _stream_process(command, cwd, env, run, on_line, log, deadline, work_root):
 
 
 def _copy_artifacts(stage, build_dirs, destination, target, language):
-    suffixes = ({'.apk'} if language == 'gradle'
+    suffixes = ({'.apk'} if language == 'gradle' or target in ('android-flutter-apk', 'android-tauri-apk')
+                else None if language == 'flutter' and target == 'windows-x64'
+                else WINDOWS_ARTIFACTS | {'.msi'} if language == 'tauri'
                 else {'.so'} if target == 'android-arm64' else WINDOWS_ARTIFACTS)
     copied, total = [], 0
     for build_dir in build_dirs:
         if not build_dir.exists():
             continue
         for path in build_dir.rglob('*'):
-            if not path.is_file() or path.suffix.lower() not in suffixes:
+            if not path.is_file() or (suffixes is not None and path.suffix.lower() not in suffixes):
                 continue
             relative = path.relative_to(build_dir)
             if 'CMakeFiles' in relative.parts or 'Testing' in relative.parts:
                 continue
             if language == 'gradle' and not {'outputs', 'apk'}.issubset({part.lower() for part in relative.parts}):
+                continue
+            if target == 'android-flutter-apk' and not {'outputs', 'flutter-apk'}.issubset({part.lower() for part in relative.parts}):
                 continue
             if build_dir == stage and suffixes == WINDOWS_ARTIFACTS:
                 parts = {part.lower() for part in relative.parts}
@@ -346,14 +436,14 @@ def _copy_artifacts(stage, build_dirs, destination, target, language):
 
 def _tool_versions(facts):
     versions = {}
-    for name in ('cmake', 'cargo', 'rustc', 'ninja', 'msbuild', 'java'):
+    for name in ('cmake', 'cargo', 'rustc', 'ninja', 'msbuild', 'java', 'flutter', 'node'):
         executable = facts.get(name)
         if not executable:
             continue
         try:
-            args = [executable, '-version', '-nologo'] if name == 'msbuild' else (
-                [executable, '-version'] if name == 'java' else [executable, '--version'])
-            result = subprocess.run(args, capture_output=True, text=True,
+            args = ['-version', '-nologo'] if name == 'msbuild' else (
+                ['-version'] if name == 'java' else ['--version'])
+            result = subprocess.run(_tool_command(executable, args), capture_output=True, text=True,
                                     errors='replace', timeout=10)
             versions[name] = (result.stdout or result.stderr).splitlines()[0][:200]
         except (OSError, subprocess.SubprocessError):
@@ -362,6 +452,14 @@ def _tool_versions(facts):
         versions['visual_studio'] = facts['visual_studio_year']
     if facts.get('android_ndk'):
         versions['android_ndk'] = Path(facts['android_ndk']).name
+    manager = facts.get('package_manager_path')
+    if manager:
+        try:
+            result = subprocess.run(_tool_command(manager, ['--version']), capture_output=True, text=True,
+                                    errors='replace', timeout=10)
+            versions['package_manager'] = (result.stdout or result.stderr).splitlines()[0][:200]
+        except (OSError, subprocess.SubprocessError):
+            versions['package_manager'] = 'version unavailable'
     return versions
 
 
@@ -372,10 +470,16 @@ def run_build(project, target, output_root='data/builds', language='auto', offli
     source = Path(project).expanduser().resolve()
     if not source.is_dir():
         raise BuildError('项目目录不存在。')
-    if target not in ('windows-x64', 'android-arm64', 'android-apk'):
+    if target not in ('windows-x64', 'android-arm64', 'android-apk', 'android-flutter-apk', 'android-tauri-apk'):
         raise BuildError('不支持的目标平台。')
     language = detect_language(source, language)
-    facts = check_toolchains(language, target)
+    if language == 'flutter':
+        platform_dir = 'android' if target == 'android-flutter-apk' else 'windows'
+        if not (source / platform_dir).is_dir():
+            raise BuildError(f'Flutter 项目缺少 {platform_dir}/ 平台目录。')
+    if language == 'tauri' and target == 'android-tauri-apk' and not (source / 'src-tauri' / 'gen' / 'android').is_dir():
+        raise BuildError('Tauri Android 工程未初始化；请先在项目中运行 tauri android init。')
+    facts = check_toolchains(language, target, source)
     output_base = Path(output_root).expanduser().resolve()
     if output_base == source or source in output_base.parents:
         raise BuildError('编译结果目录不能放在项目源目录里面。')
@@ -451,6 +555,53 @@ def run_build(project, target, output_root='data/builds', language='auto', offli
             else:
                 raise BuildError('项目没有 gradle-wrapper.jar，电脑也未安装全局 Gradle。')
             build_dirs.append(stage)
+        elif language == 'flutter':
+            flutter_args = (['build', 'apk', '--debug', '--target-platform', 'android-arm64']
+                            if target == 'android-flutter-apk' else ['build', 'windows', '--release'])
+            if offline:
+                flutter_args.insert(0, '--offline')
+            if target == 'android-flutter-apk':
+                sdk_path = str(Path(facts['android_sdk']))
+                env['ANDROID_HOME'] = sdk_path
+                env['ANDROID_SDK_ROOT'] = sdk_path
+                env['NDK_HOME'] = str(facts['android_ndk'])
+                env['ANDROID_NDK_HOME'] = str(facts['android_ndk'])
+                env['ANDROID_NDK_ROOT'] = str(facts['android_ndk'])
+                build_dirs.append(stage)
+            else:
+                env.update(_vs_environment(_visual_studio()))
+                build_dirs.append(stage / 'build' / 'windows' / 'x64' / 'runner' / 'Release')
+            commands = [_tool_command(facts['flutter'], flutter_args)]
+        elif language == 'tauri':
+            manager = facts['package_manager']
+            manager_path = facts['package_manager_path']
+            if offline:
+                env['CARGO_NET_OFFLINE'] = 'true'
+            if manager == 'pnpm':
+                install_args = ['install', '--frozen-lockfile'] if (stage / 'pnpm-lock.yaml').is_file() else ['install']
+            elif manager == 'yarn':
+                install_args = ['install', '--frozen-lockfile'] if (stage / 'yarn.lock').is_file() else ['install']
+            else:
+                install_args = ['ci'] if (stage / 'package-lock.json').is_file() else ['install']
+            if offline:
+                install_args.append('--offline')
+            install_command = _tool_command(manager_path, install_args)
+            tauri_cli = stage / 'node_modules' / '.bin' / 'tauri.cmd'
+            if target == 'android-tauri-apk':
+                sdk_path = str(Path(facts['android_sdk']))
+                env['ANDROID_HOME'] = sdk_path
+                env['ANDROID_SDK_ROOT'] = sdk_path
+                env['NDK_HOME'] = str(facts['android_ndk'])
+                env['ANDROID_NDK_HOME'] = str(facts['android_ndk'])
+                env['ANDROID_NDK_ROOT'] = str(facts['android_ndk'])
+                tauri_args = ['android', 'build', '--apk', '--target', 'aarch64']
+                build_dirs.append(stage / 'src-tauri' / 'gen' / 'android' / 'app' / 'build' / 'outputs' / 'apk')
+            else:
+                env.update(_vs_environment(_visual_studio()))
+                tauri_args = ['build']
+                build_dirs.extend([stage / 'src-tauri' / 'target' / 'release' / 'bundle',
+                                   stage / 'src-tauri' / 'target' / 'release'])
+            commands = [install_command, _tool_command(tauri_cli, tauri_args)]
         else:
             vs = _visual_studio()
             env.update(_vs_environment(vs))
@@ -468,7 +619,7 @@ def run_build(project, target, output_root='data/builds', language='auto', offli
             commands = [[facts['msbuild'], str(project_file), '/nologo', '/m:2',
                          '/p:Configuration=Release', '/p:Platform=' + build_platform, '/verbosity:minimal']]
             build_dirs.append(stage)
-        configuration = 'Debug' if language == 'gradle' else 'Release'
+        configuration = 'Debug' if language == 'gradle' or target == 'android-flutter-apk' else 'Release'
         with log_path.open('w', encoding='utf-8', newline='\n') as log:
             try:
                 log.write(f'Project: {source.name}\nLanguage: {language}\nTarget: {target}\nOffline: {offline}\n\n')
@@ -489,6 +640,8 @@ def run_build(project, target, output_root='data/builds', language='auto', offli
                 raise
             else:
                 artifacts = _copy_artifacts(stage, build_dirs, output / 'artifacts', target, language)
+                if language in ('gradle', 'flutter', 'tauri') and not artifacts:
+                    raise BuildError('构建命令成功，但没有找到 APK/Windows 运行包产物。')
                 manifest = []
                 for artifact in artifacts:
                     digest = hashlib.sha256()
