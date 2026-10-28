@@ -20,6 +20,7 @@ import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
@@ -57,6 +58,8 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     private String deviceId;
     private boolean checking = false;
+    private volatile boolean mdnsScanning = false;
+    private long lastAutoDiscoveryAt;
     private final Runnable refresh = new Runnable() {
         @Override public void run() { checkStatus(); handler.postDelayed(this, 10000); }
     };
@@ -274,8 +277,9 @@ public class MainActivity extends Activity {
         return true;
     }
     private void discoverComputer() {
-        if (discovery != null) { status.setText("正在通过 mDNS 查找电脑，请稍候…"); return; }
+        if (mdnsScanning) { status.setText("正在通过 mDNS 查找电脑，请稍候…"); return; }
         nsd = (NsdManager)getSystemService(Context.NSD_SERVICE);
+        mdnsScanning = true;
         discovery = new NsdManager.DiscoveryListener() {
             @Override public void onDiscoveryStarted(String type) { handler.post(() -> status.setText("正在通过 mDNS 查找 PocketFleet 电脑服务…")); }
             @Override public void onServiceFound(NsdServiceInfo service) {
@@ -303,6 +307,25 @@ public class MainActivity extends Activity {
     private void stopDiscovery() {
         if (nsd != null && discovery != null) try { nsd.stopServiceDiscovery(discovery); } catch (Exception ignored) { }
         discovery = null;
+        mdnsScanning = false;
+    }
+    private boolean rediscoverAfterNetworkFailure(String address, Exception error) {
+        if (!(error instanceof java.net.UnknownHostException || error instanceof java.net.ConnectException ||
+                error instanceof java.net.SocketTimeoutException || error instanceof java.net.NoRouteToHostException ||
+                error instanceof java.net.SocketException)) return false;
+        try { if (!"http".equalsIgnoreCase(new URL(address).getProtocol())) return false; }
+        catch (Exception ignored) { return false; }
+        if (mdnsScanning) return true;
+        long now = SystemClock.elapsedRealtime();
+        if (lastAutoDiscoveryAt != 0 && now - lastAutoDiscoveryAt < 30000) return false;
+        lastAutoDiscoveryAt = now;
+        handler.post(() -> {
+            if (!isFinishing() && !isDestroyed() && !mdnsScanning) {
+                status.setText("电脑地址当前不可达，正在通过 mDNS 重新查找…");
+                discoverComputer();
+            }
+        });
+        return true;
     }
     private String b64(byte[] data) { return android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP); }
     private String b64(String data) { return b64(data.getBytes(StandardCharsets.UTF_8)); }
@@ -384,7 +407,11 @@ public class MainActivity extends Activity {
                             " · 节点 " + info.optString("worker_version", "0.1.0") + "\n可执行任务：" + (info.optJSONArray("tasks") == null ? "3 类（请更新 APK）" : info.optJSONArray("tasks").length() + " 类"));
                     break;
                 }
-            } catch (Exception e) { message = "电脑连接失败：" + e.getMessage() + "\n检查电脑 mDNS 地址、令牌设置、防火墙和网络。"; }
+            } catch (Exception e) {
+                message = rediscoverAfterNetworkFailure(address, e)
+                        ? "电脑地址当前不可达，正在通过 mDNS 重新查找…"
+                        : "电脑连接失败：" + e.getMessage() + "\n检查电脑 mDNS 地址、令牌设置、防火墙和网络。";
+            }
             finally { if (connection != null) connection.disconnect(); }
             final String result = message;
             handler.post(() -> { checking = false; if (!isDestroyed()) status.setText(result); });
