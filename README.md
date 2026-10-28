@@ -10,12 +10,14 @@
 
 - `pocketfleet-debug.apk`：在仓库 Releases 页面下载，或本地构建到 `dist/`。安装包不放进 Git 源码历史。
 - `启动管理端.cmd`：Windows 图形管理窗口，含设备列表、任务提交和结果下载。
+- Windows 管理端另含本机编译窗口，支持 CMake/Cargo（Windows x64、Android `arm64-v8a`）、Gradle Android Debug APK 与 Visual Studio MSBuild（Windows x64）；需自行安装对应工具链。
 - `android/`：安卓原生 Java 应用源码及 Gradle Wrapper。
 - `worker/worker.py`：APK 内附的 Python 执行节点，无 pip 依赖。
 - `worker/tasks.py`：新增任务实现、共享任务目录、参数校验与能力识别；支持 XLSX 转换、扫描件 OCR、视频字幕 OCR。
 - `pc/`：Python 管理服务、桌面窗口及命令行工具，无 pip 依赖。
 - `docs/使用指南.md`：从安装、配对到任务执行的完整步骤，含 USB 连接方案。
 - `docs/功能与后续方向.md`：安卓能跑什么、当前支持范围及后续扩展方向。
+- `docs/编译任务需求.md`：本机 CMake/Cargo/Gradle/MSBuild 构建范围、工具链和限制。
 - `docs/开发说明.md`：通信协议、构建方法、数据位置与测试说明。
 
 ## 第一次跑起来
@@ -71,4 +73,4 @@ APK 构建结果和测试结果见 `docs/验证记录.md`。**尚未完成真机
 
 配对令牌和任务数据库运行时保存在 `data/`，手机配置位于应用与 Termux 私有目录，均不应提交 Git。`.gitignore` 已排除运行数据、本地配置、密钥、日志、构建缓存和签名文件。发布前可运行 `python scripts/check-privacy.py` 检查 Git 暂存区及已跟踪文件。
 
-自定义 Python 路径也可写入 `.local/python-path.txt`（一行完整路径）；`.local/` 仅用于本地设置，不随仓库上传。隐私边界与维护方式见 [隐私说明](docs/隐私说明.md)。
+自定义 Python 路径也可写入 `.local/python-path.txt`（一行完整路径）；`.local/` 仅用于本地设置，不随仓库上传。隐私边界与维护方式见 [隐私说明](docs/隐私说明.md)。编译入口与工具链要求见 [编译任务需求](docs/编译任务需求.md)。

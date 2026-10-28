@@ -1,6 +1,7 @@
 """Windows desktop console. Standard-library tkinter, no browser or pip needed."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import queue
 import socket
@@ -8,6 +9,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from pc.build import BuildError, BuildRun, check_toolchains, detect_language, run_build
 from pc.client import Client, run_workflow, save_batch_results, save_result, submit_task
 from pc.server import Store, make_server
 from worker.tasks import CATALOG, supports_per_file, validate_task
@@ -32,6 +34,8 @@ class Console:
         self.events = queue.Queue()
         self.server = self.client = None
         self.refreshing = False
+        self.build_running = False
+        self.active_build_run = None
         self.names = {}
         self.jobs_data = {}
         style = ttk.Style()
@@ -99,6 +103,7 @@ class Console:
         ttk.Button(result_actions, text='下载所选任务结果 ZIP', command=self.download).pack(side='right')
         ttk.Button(result_actions, text='收集最近按文件批次', command=self.download_batch).pack(side='right', padx=5)
         ttk.Button(result_actions, text='新建顺序工作流', command=self.workflow_dialog).pack(side='left')
+        ttk.Button(result_actions, text='本机编译', command=self.build_dialog).pack(side='left', padx=5)
         self.last_batch_manifest = None
         self.status = tk.StringVar(value='文件单次上限 24 MiB / 1000 个。每台手机同时执行一个任务。')
         ttk.Label(body, textvariable=self.status, wraplength=940).pack(anchor='w')
@@ -172,6 +177,209 @@ class Console:
         elif options.get('delimiter') == '制表符':
             options['delimiter'] = '\t'
         return options
+
+    def build_dialog(self):
+        window = tk.Toplevel(self.root)
+        window.title('本机编译 · C++ / Rust / Android / Windows')
+        window.geometry('900x650')
+        window.minsize(700, 500)
+        body = ttk.Frame(window, padding=14)
+        body.pack(fill='both', expand=True)
+        project = tk.StringVar()
+        language = tk.StringVar(value='自动识别')
+        target = tk.StringVar(value='Windows x64')
+        output = tk.StringVar(value=str((Path('data') / 'builds').resolve()))
+        offline = tk.BooleanVar(value=False)
+        active_run = {'value': None}
+        events = queue.Queue()
+
+        ttk.Label(body, text='项目目录（根目录需有 CMakeLists.txt、Cargo.toml、Gradle wrapper 或 Visual Studio 工程）').pack(anchor='w')
+        row = ttk.Frame(body)
+        row.pack(fill='x', pady=(3, 9))
+        ttk.Entry(row, textvariable=project).pack(side='left', fill='x', expand=True)
+        ttk.Button(row, text='选择目录', command=lambda: project.set(filedialog.askdirectory() or project.get())).pack(side='left', padx=(5, 0))
+
+        settings = ttk.Frame(body)
+        settings.pack(fill='x', pady=2)
+        ttk.Label(settings, text='项目类型').pack(side='left')
+        language_box = ttk.Combobox(settings, textvariable=language,
+                     values=['自动识别', 'C++ / CMake', 'Rust / Cargo', 'Android / Gradle', 'Windows / MSBuild'],
+                     state='readonly', width=20)
+        language_box.pack(side='left', padx=(5, 16))
+        ttk.Label(settings, text='目标').pack(side='left')
+        target_box = ttk.Combobox(settings, textvariable=target, values=['Windows x64', 'Android arm64-v8a'],
+                     state='readonly', width=20)
+        target_box.pack(side='left', padx=5)
+        offline_box = ttk.Checkbutton(settings, text='离线依赖模式', variable=offline)
+        offline_box.pack(side='left', padx=12)
+
+        ttk.Label(body, text='结果目录').pack(anchor='w', pady=(8, 0))
+        outrow = ttk.Frame(body)
+        outrow.pack(fill='x', pady=(3, 8))
+        ttk.Entry(outrow, textvariable=output).pack(side='left', fill='x', expand=True)
+        ttk.Button(outrow, text='选择目录', command=lambda: output.set(filedialog.askdirectory() or output.get())).pack(side='left', padx=(5, 0))
+
+        status = tk.StringVar(value='构建在此电脑执行，不会提交给手机。Android APK 当前生成 Debug 包。')
+        ttk.Label(body, textvariable=status, wraplength=850).pack(anchor='w', pady=4)
+        log_frame = ttk.Frame(body)
+        log_frame.pack(fill='both', expand=True, pady=5)
+        log = tk.Text(log_frame, wrap='none', height=20, state='disabled', font=('Consolas', 9))
+        scrollbar = ttk.Scrollbar(log_frame, orient='vertical', command=log.yview)
+        log.configure(yscrollcommand=scrollbar.set)
+        log.pack(side='left', fill='both', expand=True)
+        scrollbar.pack(side='right', fill='y')
+        buttons = ttk.Frame(body)
+        buttons.pack(fill='x', pady=(5, 0))
+        check_button = ttk.Button(buttons, text='检查工具链')
+        check_button.pack(side='left')
+        start_button = ttk.Button(buttons, text='开始构建')
+        start_button.pack(side='right')
+        cancel_button = ttk.Button(buttons, text='取消构建', state='disabled')
+        cancel_button.pack(side='right', padx=6)
+
+        def append_log(line):
+            log.configure(state='normal')
+            log.insert('end', line + '\n')
+            log.see('end')
+            log.configure(state='disabled')
+
+        def chosen_language():
+            return {'自动识别': 'auto', 'C++ / CMake': 'cpp', 'Rust / Cargo': 'rust',
+                    'Android / Gradle': 'gradle', 'Windows / MSBuild': 'msbuild'}[language.get()]
+
+        def chosen_target():
+            return {'Windows x64': 'windows-x64', 'Android arm64-v8a': 'android-arm64',
+                    'Android Debug APK': 'android-apk'}[target.get()]
+
+        def update_target_choices(*_args):
+            selected = chosen_language()
+            if selected == 'auto' and project.get().strip() and Path(project.get().strip()).is_dir():
+                try:
+                    selected = detect_language(project.get().strip(), 'auto')
+                except BuildError:
+                    pass
+            allowed = ['Android Debug APK'] if selected == 'gradle' else (
+                ['Windows x64'] if selected == 'msbuild' else ['Windows x64', 'Android arm64-v8a'])
+            target_box['values'] = allowed
+            if target.get() not in allowed:
+                target.set(allowed[0])
+            offline_box.configure(state='disabled' if selected == 'msbuild' else 'normal')
+            if selected == 'gradle':
+                status.set('Android Gradle 工程将构建 assembleDebug APK；需 Java 17+ 与 Android SDK。')
+            elif selected == 'msbuild':
+                offline.set(False)
+                status.set('Visual Studio solution/project 将用 MSBuild 构建 Windows x64 Release。')
+            else:
+                status.set('CMake/Cargo 可构建 Windows x64 或 Android arm64-v8a 原生产物。')
+
+        def check():
+            source = project.get().strip()
+            if not source:
+                messagebox.showerror('缺少项目目录', '请选择一个项目目录。', parent=window)
+                return
+            check_button.configure(state='disabled')
+            status.set('正在检查项目和工具链……')
+            requested = chosen_language()
+            build_target = chosen_target()
+            def inspect():
+                try:
+                    resolved = detect_language(source, requested)
+                    facts = check_toolchains(resolved, build_target)
+                    events.put(('check', f'可构建：{resolved} → {build_target}\n工具链：' + json.dumps(facts, ensure_ascii=False, indent=2), None))
+                except Exception as exc:
+                    events.put(('check', None, str(exc)))
+            threading.Thread(target=inspect, daemon=True).start()
+
+        def start():
+            if self.build_running:
+                messagebox.showinfo('已有构建运行', '当前已有一个本机编译任务，请等待完成或取消后再开始。', parent=window)
+                return
+            source = project.get().strip()
+            if not source or not Path(source).is_dir():
+                messagebox.showerror('项目目录无效', '请选择存在的项目目录。', parent=window)
+                return
+            if not output.get().strip():
+                messagebox.showerror('结果目录无效', '请选择结果保存目录。', parent=window)
+                return
+            if not messagebox.askyesno('确认执行本地构建',
+                    'CMakeLists.txt、Cargo build.rs、Gradle 插件、MSBuild targets 和依赖可能执行项目代码。只对你信任的项目继续。\n\n现在开始构建？',
+                    parent=window):
+                return
+            run = BuildRun()
+            active_run['value'] = run
+            self.active_build_run = run
+            self.build_running = True
+            start_button.configure(state='disabled')
+            check_button.configure(state='disabled')
+            cancel_button.configure(state='normal')
+            status.set('正在准备构建……')
+            lang = chosen_language()
+            build_target = chosen_target()
+            result_root = output.get().strip()
+            offline_mode = offline.get()
+            def execute_build():
+                try:
+                    result = run_build(source, build_target, result_root, lang, offline_mode,
+                                       on_line=lambda line: events.put(('line', line, None)), run=run)
+                    events.put(('done', str(result), None))
+                except Exception as exc:
+                    events.put(('done', None, str(exc)))
+                finally:
+                    self.build_running = False
+            threading.Thread(target=execute_build, daemon=True).start()
+
+        def cancel():
+            if active_run['value']:
+                status.set('正在终止构建进程……')
+                active_run['value'].cancel()
+
+        def close():
+            if active_run['value']:
+                active_run['value'].cancel()
+                self.active_build_run = None
+            window.destroy()
+
+        def pump():
+            if not window.winfo_exists():
+                return
+            try:
+                while True:
+                    kind, result, error = events.get_nowait()
+                    if kind == 'line':
+                        append_log(result)
+                    elif kind == 'check':
+                        check_button.configure(state='normal')
+                        status.set('工具链检查完成。' if not error else '检查未通过。')
+                        append_log(result if not error else error)
+                    else:
+                        active_run['value'] = None
+                        self.active_build_run = None
+                        cancel_button.configure(state='disabled')
+                        check_button.configure(state='normal')
+                        start_button.configure(state='normal')
+                        if error:
+                            cancelled = '已取消构建' in error
+                            status.set(('构建已取消：' if cancelled else '构建失败：') + error)
+                            append_log(('构建已取消：' if cancelled else '构建失败：') + error)
+                        else:
+                            status.set('构建完成：' + result)
+                            append_log('结果目录：' + result)
+                            try:
+                                os.startfile(result)
+                            except (AttributeError, OSError):
+                                pass
+            except queue.Empty:
+                pass
+            window.after(150, pump)
+
+        check_button.configure(command=check)
+        start_button.configure(command=start)
+        cancel_button.configure(command=cancel)
+        language_box.bind('<<ComboboxSelected>>', update_target_choices)
+        project.trace_add('write', update_target_choices)
+        update_target_choices()
+        window.protocol('WM_DELETE_WINDOW', close)
+        window.after(150, pump)
 
     def tree(self, parent, columns, labels, height):
         tree = ttk.Treeview(parent, columns=columns, show='headings', height=height, selectmode='browse')
@@ -432,6 +640,8 @@ class Console:
                             lambda result: self.status.set('已保存：' + result))
 
     def close(self):
+        if self.active_build_run:
+            self.active_build_run.cancel()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
