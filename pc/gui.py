@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import socket
 import threading
 import tkinter as tk
@@ -11,17 +12,9 @@ from tkinter import filedialog, messagebox, ttk
 
 from pc.build import BuildError, BuildRun, check_toolchains, detect_language, run_build
 from pc.client import Client, run_workflow, save_batch_results, save_result, submit_task
+from pc.mdns import Advertiser
 from pc.server import Store, make_server
 from worker.tasks import CATALOG, supports_per_file, validate_task
-
-
-def local_ip():
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
-            connection.connect(('192.0.2.1', 9))
-            return connection.getsockname()[0]
-    except OSError:
-        return '电脑局域网IP'
 
 
 class Console:
@@ -32,7 +25,7 @@ class Console:
         root.minsize(850, 680)
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.events = queue.Queue()
-        self.server = self.client = None
+        self.server = self.client = self.mdns = None
         self.refreshing = False
         self.build_running = False
         self.active_build_run = None
@@ -52,6 +45,8 @@ class Console:
         ttk.Entry(top, textvariable=self.port, width=7).pack(side='left', padx=6)
         self.start_button = ttk.Button(top, text='启动局域网服务', command=self.start)
         self.start_button.pack(side='left', padx=6)
+        self.no_token = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text='允许无令牌连接（仅可信局域网）', variable=self.no_token).pack(side='left', padx=6)
         ttk.Button(top, text='复制配对令牌', command=self.copy_token).pack(side='left', padx=6)
         ttk.Button(top, text='刷新', command=self.refresh).pack(side='left')
         self.address = tk.StringVar(value='服务尚未启动。手机和电脑应连接同一局域网。')
@@ -417,11 +412,18 @@ class Console:
             if not 1 <= port <= 65535:
                 raise ValueError('端口范围：1–65535')
             self.store = Store('data')
-            self.server = make_server('0.0.0.0', port, self.store)
+            self.server = make_server('0.0.0.0', port, self.store, require_token=not self.no_token.get())
+            try:
+                self.mdns = Advertiser(port)
+            except OSError:
+                self.mdns = None
             self.client = Client(f'http://127.0.0.1:{port}', self.store.token)
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
             self.start_button.configure(state='disabled')
-            self.address.set(f'手机填写：http://{local_ip()}:{port}  ·  令牌请点“复制配对令牌”  ·  仅可信局域网使用')
+            mdns_name = re.sub(r'[^a-z0-9-]+', '-', socket.gethostname().lower()).strip('-') or 'computer'
+            auth_hint = '无需令牌' if self.no_token.get() else '令牌请点“复制配对令牌”'
+            discovery_hint = 'mDNS 已发布' if self.mdns else 'mDNS 发布不可用，可尝试电脑名.local'
+            self.address.set(f'手机点“自动发现电脑”或填写：http://{mdns_name}.local:{port}  ·  {auth_hint}  ·  {discovery_hint}  ·  仅可信局域网使用')
             self.refresh()
         except Exception as exc:
             messagebox.showerror('启动失败', str(exc))
@@ -429,6 +431,9 @@ class Console:
     def copy_token(self):
         if not self.client:
             self.status.set('请先启动服务。')
+            return
+        if self.no_token.get():
+            self.status.set('此服务已允许无令牌连接，手机配对令牌栏留空即可。')
             return
         self.root.clipboard_clear()
         self.root.clipboard_append(self.store.token)
@@ -667,6 +672,8 @@ class Console:
         if self.server:
             self.server.shutdown()
             self.server.server_close()
+        if self.mdns:
+            self.mdns.close()
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
 

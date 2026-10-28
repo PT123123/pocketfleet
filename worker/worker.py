@@ -341,9 +341,11 @@ class Worker:
                                 'result': {'error': 'Worker restarted during task; partial files remain on phone'}})
 
     def request(self, path, data):
+        headers = {'Content-Type': 'application/json'}
+        if self.config.get('token'):
+            headers['Authorization'] = 'Bearer ' + self.config['token']
         request = urllib.request.Request(self.config['server'].rstrip('/') + path,
-                  json.dumps(data).encode(), {'Authorization': 'Bearer ' + self.config['token'],
-                                             'Content-Type': 'application/json'})
+                  json.dumps(data).encode(), headers)
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
 

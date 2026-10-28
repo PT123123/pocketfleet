@@ -143,7 +143,7 @@ class Store:
             return {'accepted': True, 'state': state}
 
 
-def make_server(host, port, store):
+def make_server(host, port, store, require_token=True):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             # Do not log tokens, payloads, or model responses.
@@ -160,7 +160,7 @@ def make_server(host, port, store):
 
         def handle_request(self):
             self.connection.settimeout(30)
-            if not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + store.token):
+            if require_token and not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + store.token):
                 self.respond(401, {'error': 'Invalid token'})
                 return
             try:
@@ -211,9 +211,10 @@ def main():
     parser.add_argument('--host', default='127.0.0.1', help='Use 0.0.0.0 for LAN access')
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--data', default='data')
+    parser.add_argument('--no-token', action='store_true', help='Disable API authentication (trusted LAN only)')
     args = parser.parse_args()
     store = Store(args.data)
-    server = make_server(args.host, args.port, store)
+    server = make_server(args.host, args.port, store, require_token=not args.no_token)
     print(f'Listening on {args.host}:{server.server_port}\nPairing token: {store.token}\nData: {store.directory.resolve()}', flush=True)
     try:
         server.serve_forever()
