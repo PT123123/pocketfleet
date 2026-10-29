@@ -57,6 +57,9 @@ public class MainActivity extends Activity {
     private NsdManager nsd;
     private NsdManager.DiscoveryListener discovery;
     private TextView status;
+    private TextView pageHeading;
+    private TextView[] navItems;
+    private ScrollView[] pages;
     private LinearLayout taskList;
     private TextView taskSummary;
     private SharedPreferences prefs;
@@ -76,18 +79,70 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("fleet", MODE_PRIVATE);
         deviceId = prefs.getString("id", UUID.randomUUID().toString());
         prefs.edit().putString("id", deviceId).apply();
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setClipToPadding(false);
-        scroll.setBackgroundColor(BG);
-        FrameLayout page = new FrameLayout(this);
-        scroll.addView(page, new ScrollView.LayoutParams(-1, -2));
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(0, dp(24), 0, dp(36));
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(22), dp(10), dp(22), dp(8));
+        topBar.setBackgroundColor(BG);
+        LinearLayout headingCopy = new LinearLayout(this);
+        headingCopy.setOrientation(LinearLayout.VERTICAL);
+        TextView brand = new TextView(this);
+        brand.setText("POCKETFLEET"); brand.setTextSize(10); brand.setTextColor(ACCENT);
+        brand.setTypeface(null, Typeface.BOLD); brand.setIncludeFontPadding(false);
+        pageHeading = new TextView(this);
+        pageHeading.setTextSize(20); pageHeading.setTextColor(TEXT);
+        pageHeading.setTypeface(null, Typeface.BOLD); pageHeading.setIncludeFontPadding(false);
+        headingCopy.addView(brand);
+        LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(-1, -2);
+        headingParams.topMargin = dp(3);
+        headingCopy.addView(pageHeading, headingParams);
+        topBar.addView(headingCopy, new LinearLayout.LayoutParams(0, -2, 1));
+        root.addView(topBar, new LinearLayout.LayoutParams(-1, -2));
+        FrameLayout pageHost = new FrameLayout(this);
+        root.addView(pageHost, new LinearLayout.LayoutParams(-1, 0, 1));
         int contentWidth = Math.min(dp(720), getResources().getDisplayMetrics().widthPixels - dp(36));
-        FrameLayout.LayoutParams bodyParams = new FrameLayout.LayoutParams(contentWidth, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        page.addView(body, bodyParams);
+        pages = new ScrollView[3];
+        LinearLayout[] bodies = new LinearLayout[3];
+        for (int i = 0; i < pages.length; i++) {
+            ScrollView scroll = new ScrollView(this);
+            scroll.setFillViewport(true); scroll.setClipToPadding(false); scroll.setBackgroundColor(BG);
+            pages[i] = scroll;
+            pageHost.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+            FrameLayout page = new FrameLayout(this);
+            scroll.addView(page, new ScrollView.LayoutParams(-1, -2));
+            LinearLayout body = new LinearLayout(this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setPadding(0, dp(10), 0, dp(26));
+            bodies[i] = body;
+            FrameLayout.LayoutParams bodyParams = new FrameLayout.LayoutParams(contentWidth, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            page.addView(body, bodyParams);
+            if (i > 0) scroll.setVisibility(View.GONE);
+        }
+        LinearLayout navigation = new LinearLayout(this);
+        navigation.setOrientation(LinearLayout.HORIZONTAL);
+        navigation.setPadding(dp(12), dp(7), dp(12), dp(7));
+        navigation.setBackground(rounded(Color.rgb(12, 20, 34), 18, Color.rgb(31, 43, 62), 1));
+        LinearLayout.LayoutParams navParams = new LinearLayout.LayoutParams(-1, -2);
+        navParams.setMargins(dp(14), dp(4), dp(14), dp(8));
+        root.addView(navigation, navParams);
+        navItems = new TextView[3];
+        String[] navLabels = {"连接设置", "节点控制", "任务中心"};
+        for (int i = 0; i < navItems.length; i++) {
+            final int pageIndex = i;
+            TextView item = new TextView(this);
+            item.setText(navLabels[i]); item.setTextSize(13); item.setGravity(Gravity.CENTER);
+            item.setTypeface(null, Typeface.BOLD); item.setIncludeFontPadding(false);
+            item.setPadding(dp(5), dp(12), dp(5), dp(12));
+            LinearLayout.LayoutParams itemParams = new LinearLayout.LayoutParams(0, -2, 1);
+            itemParams.setMargins(dp(3), 0, dp(3), 0);
+            navigation.addView(item, itemParams);
+            navItems[i] = item;
+            item.setOnClickListener(v -> switchPage(pageIndex));
+        }
+        switchPage(0);
+        LinearLayout body = bodies[0];
 
         LinearLayout hero = card(body, true);
         TextView eyebrow = text(hero, "POCKETFLEET  /  MOBILE WORKERS", 11, ACCENT);
@@ -135,6 +190,7 @@ public class MainActivity extends Activity {
         button(setupActions, "授权执行", false, false, v -> requestPermissions(new String[]{PERMISSION}, 1));
         setup.addView(setupActions, new LinearLayout.LayoutParams(-1, -2));
 
+        body = bodies[1];
         LinearLayout agent = card(body, false);
         section(agent, "03", "Agent 模型", "可选配置。普通文件整理和媒体任务无需填写。", false);
         text(agent, "使用支持工具调用的 Chat Completions 接口。Agent 任务文档会发送到你配置的模型服务。", 13, Color.rgb(194, 205, 221));
@@ -150,6 +206,7 @@ public class MainActivity extends Activity {
         button(workerActions, "停止", false, true, v -> stopWorker());
         actions.addView(workerActions, new LinearLayout.LayoutParams(-1, -2));
         text(actions, "状态约每 10 秒刷新。请允许 Termux 后台运行并关闭电池优化。修改配置后先停止，再重新启动。", 12, MUTED);
+        body = bodies[2];
         LinearLayout jobs = card(body, false);
         LinearLayout jobsHeading = new LinearLayout(this);
         jobsHeading.setGravity(Gravity.CENTER_VERTICAL);
@@ -170,12 +227,12 @@ public class MainActivity extends Activity {
         taskList.setOrientation(LinearLayout.VERTICAL);
         taskList.setPadding(0, dp(10), 0, 0);
         jobs.addView(taskList, new LinearLayout.LayoutParams(-1, -2));
-        TextView privacy = text(body, "仅在可信局域网或 USB 隧道使用 HTTP。每台手机同时执行 1 个任务，结果由电脑端下载。", 11, MUTED);
+        TextView privacy = text(bodies[1], "仅在可信局域网或 USB 隧道使用 HTTP。每台手机同时执行 1 个任务，结果由电脑端下载。", 11, MUTED);
         privacy.setGravity(Gravity.CENTER);
         privacy.setPadding(dp(12), dp(4), dp(12), dp(4));
-        setContentView(scroll);
+        setContentView(root);
         // Keep controls clear of status/navigation bars on Android 15+.
-        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
             view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             return insets;
@@ -184,6 +241,20 @@ public class MainActivity extends Activity {
     }
 
     private int dp(float value) { return (int)(value * getResources().getDisplayMetrics().density + 0.5f); }
+    private void switchPage(int selected) {
+        if (pages == null) return;
+        String[] titles = {"连接设置", "节点控制", "任务中心"};
+        for (int i = 0; i < pages.length; i++) {
+            pages[i].setVisibility(i == selected ? View.VISIBLE : View.GONE);
+            navItems[i].setTextColor(i == selected ? TEXT : MUTED);
+            navItems[i].setBackground(i == selected
+                    ? rounded(Color.rgb(28, 47, 70), 13, Color.rgb(46, 75, 109), 1)
+                    : rounded(Color.TRANSPARENT, 13, Color.TRANSPARENT, 0));
+        }
+        pageHeading.setText(titles[selected]);
+        if (selected == 2) refreshJobs();
+        if (selected == 1) checkStatus();
+    }
     private GradientDrawable rounded(int color, int radius, int strokeColor, int strokeWidth) {
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(color);
