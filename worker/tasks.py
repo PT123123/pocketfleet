@@ -44,7 +44,7 @@ CATALOG = {
                                       'cargo': ['cargo', 'rustc']},
                 'available_requires_any_sets': [['clang'], ['clang++'], ['rustc'],
                                                 ['cmake', 'ninja', 'clang', 'clang++'], ['cargo', 'rustc']],
-                'help': '在 Termux 上编译 ARM64 本机程序：支持 C/C++ 源码、CMake 工程、单文件 Rust 和 Cargo 工程；可设置 60–1800 秒超时；只提交可信项目。'},
+                'help': '在 Termux 上编译 ARM64 本机程序：支持 C/C++ 源码、CMake 工程、单文件 Rust 和 Cargo 工程；项目编译可选 debug/release 与 60–1800 秒超时；只提交可信项目。'},
     'system_info': {'label': '设备报告', 'operations': ['report'], 'optional_input': True, 'help': '生成设备架构、Python、CPU、磁盘和工具可用性报告。'},
 }
 
@@ -65,6 +65,8 @@ def validate_task(kind, payload):
             type(options['timeout_seconds']) is not int or
             not 60 <= options['timeout_seconds'] <= MAX_COMPILE_TIMEOUT):
         raise ValueError(f'timeout_seconds must be an integer in 60..{MAX_COMPILE_TIMEOUT}')
+    if kind == 'compile' and options.get('profile', 'debug') not in ('debug', 'release'):
+        raise ValueError('profile must be debug or release')
     if options.get('encoding', 'utf-8-sig') not in ('utf-8', 'utf-8-sig', 'gb18030', 'utf-16', 'latin-1'):
         raise ValueError('Unsupported encoding')
     if 'delimiter' in options and options['delimiter'] not in (',', '\t', ';', '|'):
@@ -617,8 +619,9 @@ def run_process(command, log_path, stop, timeout=60):
 
 def compile_native(inputs, outputs, operation, options, stop):
     timeout = (options or {}).get('timeout_seconds', DEFAULT_COMPILE_TIMEOUT)
+    profile = (options or {}).get('profile', 'debug')
     if operation in ('cmake', 'cargo'):
-        return compile_project(inputs, outputs, operation, stop, timeout)
+        return compile_project(inputs, outputs, operation, stop, timeout, profile)
     sources_by_language = {
         'c': {'.c'},
         'cpp': {'.cc', '.cpp', '.cxx', '.c++'},
@@ -658,7 +661,7 @@ def compile_native(inputs, outputs, operation, options, stop):
     return f'Compiled {len(sources)} {operation} source file(s) for {platform.machine()} Termux; artifact: program'
 
 
-def compile_project(inputs, outputs, operation, stop, timeout):
+def compile_project(inputs, outputs, operation, stop, timeout, profile='debug'):
     started = time.monotonic()
     build_root = outputs / '.build'
     artifacts = outputs / 'artifacts'
@@ -673,7 +676,7 @@ def compile_project(inputs, outputs, operation, stop, timeout):
         if not clang or not clangxx:
             raise ValueError('CMake Android compile requires clang; install it with pkg install clang')
         configure = [cmake, '-S', str(inputs), '-B', str(build_root), '-G', 'Ninja',
-                     '-DCMAKE_BUILD_TYPE=Debug', '-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=' + str(artifacts),
+                     '-DCMAKE_BUILD_TYPE=' + profile.capitalize(), '-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=' + str(artifacts),
                      '-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=' + str(artifacts),
                      '-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY=' + str(artifacts)]
         try:
@@ -694,12 +697,33 @@ def compile_project(inputs, outputs, operation, stop, timeout):
         if not cargo:
             raise ValueError('cargo is missing on this Termux node; install it with pkg install rust')
         try:
-            run_process([cargo, 'build', '--manifest-path', str(manifest), '--target-dir', str(build_root)],
+            build_args = [cargo, 'build', '--manifest-path', str(manifest), '--target-dir', str(build_root)]
+            if profile == 'release':
+                build_args.append('--release')
+            run_process(build_args,
                         outputs / 'build.log', stop, timeout=timeout)
-            target = build_root / 'debug'
-            for path in target.iterdir() if target.is_dir() else ():
-                if path.is_file() and (os.access(path, os.X_OK) or path.suffix.lower() in ('.rlib', '.so', '.a')):
-                    shutil.copy2(path, artifacts / path.name)
+            target = build_root / profile
+            metadata_log = outputs / 'metadata.log'
+            run_process([cargo, 'metadata', '--format-version', '1', '--no-deps',
+                         '--manifest-path', str(manifest)], metadata_log, stop, timeout=60)
+            metadata = json.loads(metadata_log.read_text(encoding='utf-8'))
+            root_package = next((package for package in metadata.get('packages', [])
+                                 if Path(package.get('manifest_path', '')).resolve() == manifest.resolve()), None)
+            if root_package is None:
+                raise ValueError('Cargo metadata did not identify the root package')
+            for cargo_target in root_package.get('targets', []):
+                kinds = set(cargo_target.get('kind', []))
+                name = cargo_target.get('name', '')
+                candidates = []
+                if 'bin' in kinds:
+                    candidates.extend((target / name, target / (name + '.exe')))
+                if kinds & {'lib', 'rlib', 'dylib', 'cdylib', 'staticlib'}:
+                    candidates.extend(target / ('lib' + name + suffix)
+                                      for suffix in ('.rlib', '.so', '.a', '.dylib', '.dll'))
+                for path in candidates:
+                    if path.is_file():
+                        shutil.copy2(path, artifacts / path.name)
+                        break
         finally:
             shutil.rmtree(build_root, ignore_errors=True)
         built = [path.name for path in artifacts.iterdir() if path.is_file()]
