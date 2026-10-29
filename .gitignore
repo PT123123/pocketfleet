@@ -1,5 +1,6 @@
 .gradle/
 **/build/
+**/target/pocketfleet/
 local.properties
 __pycache__/
 *.pyc

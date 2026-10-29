@@ -254,6 +254,69 @@ def submit_task(client, kind, source, target='', operation=None, options=None, p
     return result
 
 
+def wait_for_job(client, job_id, timeout_seconds=3600, poll_interval=2):
+    """Wait for a queued/running job and return its final API record."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        job = client.request('/api/jobs/' + job_id)
+        if job.get('state') in ('done', 'failed'):
+            return job
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f'Timed out waiting for PocketFleet job {job_id}')
+        time.sleep(max(0.1, poll_interval))
+
+
+def project_output_base(source, operation):
+    """Choose an ignored, project-local build location for a returned artifact."""
+    root = Path(source).resolve()
+    if root.is_file():
+        root = root.parent
+    # Honor the requested build system first. Some workspaces contain both
+    # Cargo.toml and CMakeLists.txt, and the chosen operation is authoritative.
+    if operation == 'cargo' or (operation not in ('cmake', 'c', 'cpp', 'rust') and
+                                (root / 'Cargo.toml').is_file()):
+        return root / 'target' / 'pocketfleet'
+    if operation in ('cmake', 'c', 'cpp', 'rust') or (root / 'CMakeLists.txt').is_file():
+        return root / 'build' / 'pocketfleet'
+    return root / '.pocketfleet' / 'results'
+
+
+def retrieve_result(client, job_id, output_dir):
+    """Safely unpack a completed result into a new directory and record its location."""
+    job = client.request('/api/jobs/' + job_id)
+    if job.get('state') != 'done':
+        raise ValueError('PocketFleet job is not complete')
+    archive = (job.get('result') or {}).get('archive')
+    if not archive:
+        raise ValueError('PocketFleet job has no downloadable result archive')
+    destination = Path(output_dir).resolve()
+    destination.mkdir(parents=True, exist_ok=False)
+    unpack_result(archive, destination)
+    files = sorted(str(path.relative_to(destination)) for path in destination.rglob('*') if path.is_file())
+    client.request('/api/jobs/' + job_id + '/output', {'output_path': str(destination)})
+    return {'id': job_id, 'output_path': str(destination), 'files': files,
+            'summary': (job.get('result') or {}).get('summary')}
+
+
+def compile_project(client, source, operation='cargo', target='', options=None, output_dir=None,
+                    wait_timeout_seconds=3600, poll_interval=2):
+    """Submit a project build, wait for it, and return files under the project build tree."""
+    if operation not in ('c', 'cpp', 'rust', 'cmake', 'cargo'):
+        raise ValueError('Unsupported project compile operation: ' + str(operation))
+    options = dict(options or {})
+    job = submit_task(client, 'compile', source, target, operation, options)
+    final = wait_for_job(client, job['id'], wait_timeout_seconds, poll_interval)
+    if final.get('state') != 'done':
+        return {'id': job['id'], 'state': final.get('state'), 'source_path': str(Path(source).resolve()),
+                'result': final.get('result'), 'output_path': None}
+    base = Path(output_dir).resolve() if output_dir else project_output_base(source, operation)
+    result = retrieve_result(client, job['id'], base / job['id'])
+    result.update({'state': 'done', 'source_path': str(Path(source).resolve()),
+                   'elapsed_seconds': final.get('elapsed_seconds'), 'target': target,
+                   'operation': operation, 'options': options})
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description='Submit tasks / collect results')
     parser.add_argument('--url', default='http://127.0.0.1:8765')
@@ -272,6 +335,14 @@ def main():
     option_group.add_argument('--options', default='{}', help='Task parameters as a JSON object')
     option_group.add_argument('--options-file', help='UTF-8 JSON options file; avoids Windows shell quoting issues')
     submit.add_argument('--per-file', action='store_true', help='Submit one task per input file for parallel phones')
+    compile_command = sub.add_parser('compile', help='Build a project on an Android worker and place its results in the project tree')
+    compile_command.add_argument('--input', required=True, help='Project folder or source file')
+    compile_command.add_argument('--operation', choices=['c', 'cpp', 'rust', 'cmake', 'cargo'], default='cargo')
+    compile_command.add_argument('--target', default='', help='Optional Android worker device ID')
+    compile_command.add_argument('--profile', choices=['debug', 'release'], default='release')
+    compile_command.add_argument('--timeout', type=int, default=1800, help='Worker compile timeout in seconds')
+    compile_command.add_argument('--wait-timeout', type=int, default=3600, help='Maximum time to wait for queue and result')
+    compile_command.add_argument('--output-dir', help='Base output folder; defaults inside the project')
     result = sub.add_parser('result')
     result.add_argument('id')
     result.add_argument('--output')
@@ -285,6 +356,10 @@ def main():
     elif args.command == 'submit':
         options = json.loads(Path(args.options_file).read_text(encoding='utf-8-sig') if args.options_file else args.options)
         data = submit_task(client, args.kind, args.input, args.target, args.operation, options, args.prompt, args.per_file)
+    elif args.command == 'compile':
+        data = compile_project(client, args.input, args.operation, args.target,
+                               {'profile': args.profile, 'timeout_seconds': args.timeout},
+                               args.output_dir, args.wait_timeout)
     else:
         data = client.request('/api/jobs/' + args.id)
         if args.output:

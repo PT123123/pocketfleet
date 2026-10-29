@@ -12,7 +12,8 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 from pc.build import BuildError, BuildRun, check_toolchains, detect_language, run_build
-from pc.client import Client, run_workflow, save_batch_results, save_result, submit_task
+from pc.client import (Client, project_output_base, retrieve_result, run_workflow,
+                       save_batch_results, save_result, submit_task)
 from pc.mdns import Advertiser
 from pc.server import Store, make_server
 from worker.tasks import CATALOG, supports_per_file, validate_task
@@ -100,7 +101,8 @@ class Console:
         self.jobs.bind('<Double-1>', lambda _: self.details())
         result_actions = ttk.Frame(body)
         result_actions.pack(fill='x', pady=6)
-        ttk.Button(result_actions, text='下载所选任务结果 ZIP', command=self.download).pack(side='right')
+        ttk.Button(result_actions, text='取回所选产物 / ZIP', command=self.download).pack(side='right')
+        ttk.Button(result_actions, text='打开产物位置', command=self.open_output_location).pack(side='right', padx=5)
         ttk.Button(result_actions, text='收集最近按文件批次', command=self.download_batch).pack(side='right', padx=5)
         ttk.Button(result_actions, text='新建顺序工作流', command=self.workflow_dialog).pack(side='left')
         ttk.Button(result_actions, text='本机编译', command=self.build_dialog).pack(side='left', padx=5)
@@ -505,8 +507,9 @@ class Console:
                 '无输入' if job.get('source_recorded') else '历史（未记录）')
             elapsed = self.format_elapsed(job)
             output_path = job.get('output_path')
-            output = Path(output_path).name if output_path else (
+            output = (f'{Path(output_path).parent.name}/{Path(output_path).name}' if output_path else (
                 '已回传，未下载' if job.get('artifact_available') else '—')
+            )
             self.jobs.insert('', 'end', iid=job['id'], values=(job['kind'], job['state'],
                 job['device'] or '—', source, elapsed, output, job['id']))
         for tree, selection in ((self.devices, selected_device), (self.jobs, selected_job)):
@@ -709,8 +712,18 @@ class Console:
             self.status.set('请先选择任务。')
             return
         job_id = selection[0]
-        if self.jobs_data[job_id]['state'] != 'done':
+        job = self.jobs_data[job_id]
+        if job['state'] != 'done':
             self.status.set('该任务尚未成功完成。双击查看错误或当前状态。')
+            return
+        if job.get('output_path') and Path(job['output_path']).exists():
+            self.status.set('产物已在项目目录：' + job['output_path'])
+            return
+        if job.get('kind') == 'compile' and job.get('source_path') and job.get('operation'):
+            destination = project_output_base(job['source_path'], job['operation']) / job_id
+            self.status.set('正在把编译产物取回到项目目录：' + str(destination))
+            self.async_call(lambda: retrieve_result(self.client, job_id, destination),
+                            lambda result: self._artifact_saved(job_id, result))
             return
         path = filedialog.asksaveasfilename(defaultextension='.zip', initialfile=job_id[:8] + '-result.zip',
                                           filetypes=[('ZIP', '*.zip')])
@@ -720,7 +733,33 @@ class Console:
                 self.client.request('/api/jobs/' + job_id + '/output', {'output_path': output_path})
                 return output_path
             self.async_call(download_and_record,
-                            lambda result: self.status.set('已保存：' + result))
+                            lambda result: self._result_zip_saved(job_id, result))
+
+    def _artifact_saved(self, job_id, result):
+        if job_id in self.jobs_data:
+            self.jobs_data[job_id]['output_path'] = result['output_path']
+        self.status.set('编译产物已写入项目目录：' + result['output_path'])
+        self.refresh()
+
+    def _result_zip_saved(self, job_id, output_path):
+        if job_id in self.jobs_data:
+            self.jobs_data[job_id]['output_path'] = output_path
+        self.status.set('结果 ZIP 已保存：' + output_path)
+        self.refresh()
+
+    def open_output_location(self):
+        selection = self.jobs.selection()
+        if not selection:
+            self.status.set('请先选择一个任务。')
+            return
+        path = self.jobs_data[selection[0]].get('output_path')
+        if not path or not Path(path).exists():
+            self.status.set('此任务还没有本机产物位置；先点击“取回所选产物 / ZIP”。')
+            return
+        try:
+            os.startfile(path)
+        except OSError as exc:
+            self.status.set('无法打开产物位置：' + str(exc))
 
     def close(self):
         if self.active_build_run:

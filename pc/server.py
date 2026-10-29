@@ -61,6 +61,10 @@ class Store:
                                    (job_id,) if job_id else ()).fetchall()
             items = [{k: (json.loads(r[k]) if r[k] and k in ('result', 'depends_on') else r[k])
                       for k in r.keys() if k != 'payload'} for r in rows]
+            for item, row in zip(items, rows):
+                payload = json.loads(row['payload'] or '{}')
+                item['operation'] = payload.get('operation')
+                item['options'] = payload.get('options', {})
             if not job_id:
                 for item in items:
                     if isinstance(item['result'], dict):
