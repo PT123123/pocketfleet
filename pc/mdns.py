@@ -62,7 +62,7 @@ class Advertiser:
         ptr = self._record(SERVICE, 12, _name(self.instance))
         srv_data = struct.pack('!HHH', 0, 0, self.port) + _name(self.host)
         srv = self._record(self.instance, 33, srv_data, True)
-        txt_items = (b'path=/api/devices', b'version=0.3.0')
+        txt_items = (b'path=/api/devices', b'version=0.4.0')
         txt_data = b''.join(bytes((len(item),)) + item for item in txt_items)
         txt = self._record(self.instance, 16, txt_data, True)
         address_record = self._record(self.host, 1, socket.inet_aton(address), True)

@@ -2,7 +2,7 @@
 
 把多台安卓手机作为 Python 工作节点，由 Windows 分发任务、查看状态、下载结果。
 
-把手机放进口袋，把任务交给集群。当前版本 **0.3.0**，支持 **14 类任务**，适用任务可按文件拆分，由多台手机并行领取，也可串联为顺序工作流。新增任务与参数示例见 [任务目录](docs/任务目录.md)。
+把手机放进口袋，把任务交给集群。当前版本 **0.4.0**，支持 **15 类任务**，适用任务可按文件拆分，由多台手机并行领取，也可串联为顺序工作流。新增任务与参数示例见 [任务目录](docs/任务目录.md)。
 
 **安卓端是可安装的 APK，有自己的深色界面。** APK 负责配置、通过 mDNS 自动发现电脑、启动/停止与显示状态；Termux 提供 Python、ffmpeg 运行环境。无需 Root。Windows 只做管理，任务在手机上执行。配对令牌默认开启，可在可信局域网由管理端显式关闭。
 
@@ -10,7 +10,7 @@
 
 - `pocketfleet-debug.apk`：在仓库 Releases 页面下载，或本地构建到 `dist/`。安装包不放进 Git 源码历史。
 - `启动管理端.cmd`：Windows 图形管理窗口，含设备列表、任务提交和结果下载。
-- Windows 管理端另含本机编译窗口，支持 CMake/Cargo（Windows x64、Android `arm64-v8a`）、Gradle Android Debug APK、Flutter（Android arm64 Debug APK / Windows Release）、Tauri（Android APK / Windows installer）与 Visual Studio MSBuild（Windows x64）；需自行安装对应工具链。
+- Windows 管理端另含本机编译窗口，支持 CMake/Cargo（Windows x64、Android `arm64-v8a`）、Gradle Android Debug APK、Flutter（Android arm64 Debug APK / Windows Release）、Tauri（Android APK / Windows installer）与 Visual Studio MSBuild（Windows x64）；安卓节点还可在 Termux 编译 C/C++ 和单文件 Rust 原生程序；需自行安装对应工具链。
 - `android/`：安卓原生 Java 应用源码及 Gradle Wrapper。
 - `worker/worker.py`：APK 内附的 Python 执行节点，无 pip 依赖。
 - `worker/tasks.py`：新增任务实现、共享任务目录、参数校验与能力识别；支持 XLSX 转换、扫描件 OCR、视频字幕 OCR。

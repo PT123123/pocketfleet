@@ -36,6 +36,13 @@ CATALOG = {
     'media_info': {'label': '媒体信息', 'operations': ['probe'], 'requires': 'ffprobe', 'help': '批量读取时长、分辨率、编码和音轨信息。'},
     'subtitle': {'label': '字幕处理', 'operations': ['srt_to_vtt', 'vtt_to_srt', 'text', 'shift', 'ocr_video'], 'operation_requires': {'ocr_video': ['ffmpeg', 'tesseract']}, 'help': 'SRT/VTT 转换、提取正文、时间轴平移、视频画面字幕 OCR。'},
     'ocr': {'label': '扫描件 OCR', 'operations': ['recognize'], 'requires_all': ['tesseract', 'pdftoppm'], 'help': '识别图片与扫描 PDF，输出可搜索文本；需安装 Tesseract、Poppler 和语言包。'},
+    'compile': {'label': '安卓原生编译', 'operations': ['c', 'cpp', 'rust', 'cmake', 'cargo'],
+                'operation_requires': {'c': ['clang'], 'cpp': ['clang++'], 'rust': ['rustc'],
+                                      'cmake': ['cmake', 'ninja', 'clang', 'clang++'],
+                                      'cargo': ['cargo', 'rustc']},
+                'available_requires_any_sets': [['clang'], ['clang++'], ['rustc'],
+                                                ['cmake', 'ninja', 'clang', 'clang++'], ['cargo', 'rustc']],
+                'help': '在 Termux 上编译 ARM64 本机程序：支持 C/C++ 源码、CMake 工程、单文件 Rust 和 Cargo 工程；只提交可信项目。'},
     'system_info': {'label': '设备报告', 'operations': ['report'], 'optional_input': True, 'help': '生成设备架构、Python、CPU、磁盘和工具可用性报告。'},
 }
 
@@ -78,9 +85,19 @@ def validate_task(kind, payload):
 
 
 def available_tasks(info):
-    return [kind for kind, spec in CATALOG.items()
-            if (not spec.get('requires') or info.get(spec['requires'])) and
-            all(info.get(requirement) for requirement in spec.get('requires_all', []))]
+    result = []
+    for kind, spec in CATALOG.items():
+        if spec.get('requires') and not info.get(spec['requires']):
+            continue
+        if not all(info.get(requirement) for requirement in spec.get('requires_all', [])):
+            continue
+        any_requirement_sets = spec.get('available_requires_any_sets', [])
+        if any_requirement_sets and not any(
+                all(info.get(requirement) for requirement in requirements)
+                for requirements in any_requirement_sets):
+            continue
+        result.append(kind)
+    return result
 
 
 def requirements_for(kind, operation, options=None):
@@ -577,7 +594,7 @@ def run_process(command, log_path, stop, timeout=60):
                 if stop.wait(0.1):
                     raise RuntimeError('Worker stopping')
                 if time.monotonic() - started > timeout:
-                    raise RuntimeError('Media processing timed out')
+                    raise RuntimeError('Tool execution timed out')
                 if log_path.stat().st_size > 2 * 1024 * 1024:
                     raise ValueError('Tool output too large')
         finally:
@@ -590,6 +607,96 @@ def run_process(command, log_path, stop, timeout=60):
                     process.wait()
     if process.returncode:
         raise RuntimeError(log_path.read_bytes()[-2000:].decode('utf-8', 'replace'))
+
+
+def compile_native(inputs, outputs, operation, options, stop):
+    if operation in ('cmake', 'cargo'):
+        return compile_project(inputs, outputs, operation, stop)
+    sources_by_language = {
+        'c': {'.c'},
+        'cpp': {'.cc', '.cpp', '.cxx', '.c++'},
+        'rust': {'.rs'},
+    }
+    header_extensions = {'.h', '.hh', '.hpp', '.hxx', '.inc'}
+    source_extensions = sources_by_language[operation]
+    paths = files_under(inputs)
+    sources = [path for path in paths if path.suffix.lower() in source_extensions]
+    unsupported = [path for path in paths
+                   if path.suffix.lower() not in source_extensions and
+                   not (operation != 'rust' and path.suffix.lower() in header_extensions)]
+    if unsupported:
+        raise ValueError('Unsupported input for ' + operation + ' compile: ' + unsupported[0].name)
+    if not sources:
+        raise ValueError('No .' + operation + ' source files were provided')
+    if operation == 'rust' and len(sources) != 1:
+        raise ValueError('Termux Rust compile accepts one .rs file; Cargo projects are not supported yet')
+    if len(sources) > 32:
+        raise ValueError('Compile source limit: 32 files')
+
+    compiler_name = {'c': 'clang', 'cpp': 'clang++', 'rust': 'rustc'}[operation]
+    compiler = shutil.which(compiler_name)
+    if not compiler:
+        raise ValueError(compiler_name + ' is missing on this Termux node; install it with pkg install ' +
+                         ('rust' if operation == 'rust' else 'clang'))
+    artifact = outputs / 'program'
+    if operation == 'c':
+        command = [compiler, '-O0', '-I', str(inputs), '-o', str(artifact)]
+    elif operation == 'cpp':
+        command = [compiler, '-std=c++17', '-O0', '-I', str(inputs), '-o', str(artifact)]
+    else:
+        command = [compiler, '--edition=2021', '-C', 'opt-level=0', '-o', str(artifact)]
+    command.extend(str(path) for path in sources)
+    run_process(command, outputs / 'build.log', stop, timeout=300)
+    artifact.chmod(0o700)
+    return f'Compiled {len(sources)} {operation} source file(s) for {platform.machine()} Termux; artifact: program'
+
+
+def compile_project(inputs, outputs, operation, stop):
+    started = time.monotonic()
+    build_root = outputs / '.build'
+    artifacts = outputs / 'artifacts'
+    artifacts.mkdir()
+    if operation == 'cmake':
+        if not (inputs / 'CMakeLists.txt').is_file():
+            raise ValueError('CMake compile requires a root CMakeLists.txt')
+        cmake, ninja = shutil.which('cmake'), shutil.which('ninja')
+        if not cmake or not ninja:
+            raise ValueError('CMake Android compile requires cmake and ninja; install them with pkg install cmake ninja')
+        clang, clangxx = shutil.which('clang'), shutil.which('clang++')
+        if not clang or not clangxx:
+            raise ValueError('CMake Android compile requires clang; install it with pkg install clang')
+        configure = [cmake, '-S', str(inputs), '-B', str(build_root), '-G', 'Ninja',
+                     '-DCMAKE_BUILD_TYPE=Debug', '-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=' + str(artifacts),
+                     '-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=' + str(artifacts),
+                     '-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY=' + str(artifacts)]
+        try:
+            run_process(configure, outputs / 'configure.log', stop, timeout=300)
+            remaining = max(1, 300 - int(time.monotonic() - started))
+            run_process([cmake, '--build', str(build_root), '--parallel', '2'],
+                        outputs / 'build.log', stop, timeout=remaining)
+        finally:
+            shutil.rmtree(build_root, ignore_errors=True)
+        built = [path.name for path in artifacts.iterdir() if path.is_file()]
+    else:
+        manifest = inputs / 'Cargo.toml'
+        if not manifest.is_file():
+            raise ValueError('Cargo compile requires a root Cargo.toml')
+        cargo = shutil.which('cargo')
+        if not cargo:
+            raise ValueError('cargo is missing on this Termux node; install it with pkg install rust')
+        try:
+            run_process([cargo, 'build', '--manifest-path', str(manifest), '--target-dir', str(build_root)],
+                        outputs / 'build.log', stop, timeout=300)
+            target = build_root / 'debug'
+            for path in target.iterdir() if target.is_dir() else ():
+                if path.is_file() and (os.access(path, os.X_OK) or path.suffix.lower() in ('.rlib', '.so', '.a')):
+                    shutil.copy2(path, artifacts / path.name)
+        finally:
+            shutil.rmtree(build_root, ignore_errors=True)
+        built = [path.name for path in artifacts.iterdir() if path.is_file()]
+    if not built:
+        raise ValueError('Build completed but produced no downloadable executable or library')
+    return f'Built {operation} project for {platform.machine()} Termux; artifacts: {", ".join(sorted(built)[:20])}'
 
 
 def image(inputs, outputs, operation, options, stop):
@@ -697,13 +804,16 @@ def system_info(inputs, outputs, operation, options, stop):
     report = {'platform': platform.system(), 'release': platform.release(), 'machine': platform.machine(),
               'python': platform.python_version(), 'cpu_count': os.cpu_count(),
               'disk_total_mb': disk.total // 1048576, 'disk_free_mb': disk.free // 1048576,
-              'tools': {tool: bool(shutil.which(tool)) for tool in ('python', 'ffmpeg', 'ffprobe', 'pdftotext', 'pdftoppm', 'tesseract', 'git', 'node')}}
+              'tools': {tool: bool(shutil.which(tool)) for tool in
+                        ('python', 'clang', 'clang++', 'rustc', 'cargo', 'cmake', 'make', 'ffmpeg',
+                         'ffprobe', 'pdftotext', 'pdftoppm', 'tesseract', 'git', 'node')}}
     write_json(outputs / 'device-report.json', report)
     return 'Device report generated'
 
 
 HANDLERS = {'checksum': checksum, 'dedupe': dedupe, 'table': table, 'text': text_task, 'logs': logs,
-            'archive': archive_task, 'image': image, 'media_info': media_info, 'subtitle': subtitle, 'system_info': system_info}
+            'archive': archive_task, 'image': image, 'media_info': media_info, 'subtitle': subtitle,
+            'compile': compile_native, 'system_info': system_info}
 
 
 def execute_extra(kind, inputs, outputs, payload, stop):

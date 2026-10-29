@@ -404,6 +404,10 @@ public class MainActivity extends Activity {
                     message = (d.optBoolean("online") ? (running ? "执行任务中" : "在线 · 等待任务") : "节点离线（40 秒无心跳）") +
                             (info == null ? "" : "\nPython " + info.optString("python") + " · ffmpeg " + (info.optBoolean("ffmpeg") ? "可用" : "未安装") +
                             " · Agent " + (info.optBoolean("agent") ? "已配置" : "未配置") + "\n可用空间 " + info.optInt("free_mb") + " MB" +
+                            " · C/C++ " + (info.optBoolean("clang++") ? "可用" : "未安装") +
+                            " · Rust " + (info.optBoolean("rustc") ? "可用" : "未安装") +
+                            " · CMake " + (info.optBoolean("cmake") ? "可用" : "未安装") +
+                            " · Cargo " + (info.optBoolean("cargo") ? "可用" : "未安装") +
                             " · 节点 " + info.optString("worker_version", "0.1.0") + "\n可执行任务：" + (info.optJSONArray("tasks") == null ? "3 类（请更新 APK）" : info.optJSONArray("tasks").length() + " 类"));
                     break;
                 }
