@@ -8,6 +8,7 @@ import re
 import socket
 import threading
 import tkinter as tk
+from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 from pc.build import BuildError, BuildRun, check_toolchains, detect_language, run_build
@@ -91,7 +92,11 @@ class Console:
         self.prompt.pack(fill='x', pady=5)
         ttk.Button(task, text='提交任务', command=self.submit).pack(anchor='e')
         ttk.Label(body, text='最近 100 个任务（双击查看详情）').pack(anchor='w')
-        self.jobs = self.tree(body, ('kind', 'state', 'device', 'id'), ('类型', '状态', '执行设备', '任务 ID'), 4)
+        self.jobs = self.tree(body, ('kind', 'state', 'device', 'source', 'elapsed', 'output', 'id'),
+                              ('类型', '状态', '执行设备', '输入来源', '耗时', '产物回传', '任务 ID'), 4)
+        for column, width in {'kind': 85, 'state': 65, 'device': 105, 'source': 175,
+                              'elapsed': 85, 'output': 165, 'id': 190}.items():
+            self.jobs.column(column, width=width)
         self.jobs.bind('<Double-1>', lambda _: self.details())
         result_actions = ttk.Frame(body)
         result_actions.pack(fill='x', pady=6)
@@ -152,6 +157,7 @@ class Console:
             fields.append(('language', 'OCR 语言', 'eng+chi_sim', None))
         if kind == 'compile':
             fields.append(('timeout_seconds', '编译超时秒数（60–1800）', '1800', None))
+            fields.append(('profile', '项目构建模式', 'debug', ['debug', 'release']))
         for key, label, default, choices in fields:
             ttk.Label(self.parameters, text=label).pack(side='left', padx=(0, 4))
             variable = tk.StringVar(value=default)
@@ -494,7 +500,15 @@ class Console:
             self.target.set('任意设备')
         self.jobs_data = {job['id']: job for job in jobs}
         for job in jobs:
-            self.jobs.insert('', 'end', iid=job['id'], values=(job['kind'], job['state'], job['device'] or '—', job['id']))
+            source_path = job.get('source_path')
+            source = Path(source_path).name if source_path else (
+                '无输入' if job.get('source_recorded') else '历史（未记录）')
+            elapsed = self.format_elapsed(job)
+            output_path = job.get('output_path')
+            output = Path(output_path).name if output_path else (
+                '已回传，未下载' if job.get('artifact_available') else '—')
+            self.jobs.insert('', 'end', iid=job['id'], values=(job['kind'], job['state'],
+                job['device'] or '—', source, elapsed, output, job['id']))
         for tree, selection in ((self.devices, selected_device), (self.jobs, selected_job)):
             if selection and tree.exists(selection[0]):
                 tree.selection_set(selection[0])
@@ -646,12 +660,48 @@ class Console:
         selection = self.jobs.selection()
         if not selection:
             return
+        job = dict(self.jobs_data[selection[0]])
+        job['source_display'] = job.get('source_path') or (
+            '无输入文件/目录' if job.get('source_recorded') else '历史任务：创建时没有保存来源路径')
+        job['elapsed_display'] = self.format_elapsed(job, exact=True)
+        if job.get('output_path'):
+            job['output_display'] = job['output_path']
+        elif job.get('artifact_available'):
+            job['output_display'] = '已由平板回传，ZIP 暂存在 PocketFleet 队列；还没有另存到本机路径。点击“下载所选任务结果 ZIP”选择保存位置。'
+        else:
+            job['output_display'] = '没有可下载产物（任务可能仍在运行，或编译失败）。'
+        job['created_display'] = self.format_timestamp(job.get('created'))
+        job['started_display'] = self.format_timestamp(job.get('started_at'))
+        job['finished_display'] = self.format_timestamp(job.get('finished_at'))
         window = tk.Toplevel(self.root)
-        window.title('任务详情')
+        window.title('编译任务详情' if job.get('kind') == 'compile' else '任务详情')
         text = tk.Text(window, width=100, height=25, wrap='word')
-        text.insert('1.0', json.dumps(self.jobs_data[selection[0]], ensure_ascii=False, indent=2))
+        text.insert('1.0', json.dumps(job, ensure_ascii=False, indent=2))
         text.configure(state='disabled')
         text.pack(fill='both', expand=True)
+
+    @staticmethod
+    def format_timestamp(value):
+        return datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S') if value else '未记录'
+
+    @staticmethod
+    def format_elapsed(job, exact=False):
+        seconds = job.get('elapsed_seconds')
+        if seconds is None:
+            wall_seconds = job.get('wall_seconds')
+            if wall_seconds is not None and job.get('elapsed_basis') == 'queue_and_run':
+                return '全程 ' + Console.format_duration(wall_seconds) + ('（含排队）' if exact else '')
+            return '未记录' if exact or job.get('state') in ('done', 'failed') else '排队中'
+        return Console.format_duration(seconds)
+
+    @staticmethod
+    def format_duration(seconds):
+        seconds = max(0, int(seconds))
+        if seconds >= 3600:
+            return f'{seconds // 3600}小时 {(seconds % 3600) // 60}分'
+        if seconds >= 60:
+            return f'{seconds // 60}分 {seconds % 60}秒'
+        return f'{seconds}秒'
 
     def download(self):
         selection = self.jobs.selection()
@@ -665,7 +715,11 @@ class Console:
         path = filedialog.asksaveasfilename(defaultextension='.zip', initialfile=job_id[:8] + '-result.zip',
                                           filetypes=[('ZIP', '*.zip')])
         if path:
-            self.async_call(lambda: save_result(self.client.request('/api/jobs/' + job_id), path),
+            def download_and_record():
+                output_path = save_result(self.client.request('/api/jobs/' + job_id), path)
+                self.client.request('/api/jobs/' + job_id + '/output', {'output_path': output_path})
+                return output_path
+            self.async_call(download_and_record,
                             lambda result: self.status.set('已保存：' + result))
 
     def close(self):

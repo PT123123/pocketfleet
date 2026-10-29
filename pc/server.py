@@ -30,8 +30,10 @@ class Store:
           payload TEXT, state TEXT, device TEXT, created REAL, updated REAL, result TEXT);
         ''')
         columns = {row['name'] for row in self.db.execute('PRAGMA table_info(jobs)')}
-        if 'depends_on' not in columns:
-            self.db.execute('ALTER TABLE jobs ADD COLUMN depends_on TEXT')
+        for name, sql_type in {'depends_on': 'TEXT', 'source_path': 'TEXT', 'source_recorded': 'INTEGER NOT NULL DEFAULT 0', 'started_at': 'REAL',
+                               'finished_at': 'REAL', 'output_path': 'TEXT'}.items():
+            if name not in columns:
+                self.db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {sql_type}')
         self.db.commit()
         token_path = self.directory / 'token.txt'
         if not token_path.exists():
@@ -40,9 +42,10 @@ class Store:
 
     def expire(self):
         # Never silently rerun a job which might have already produced side effects.
-        self.db.execute("UPDATE jobs SET state='failed', result=?, updated=? WHERE state='running' AND updated<?",
+        now = time.time()
+        self.db.execute("UPDATE jobs SET state='failed', result=?, updated=?, finished_at=? WHERE state='running' AND updated<?",
                         (json.dumps({'error': 'Worker heartbeat lost; outcome unknown. Submit a new job manually.'}),
-                         time.time(), time.time() - LEASE_SECONDS))
+                         now, now, now - LEASE_SECONDS))
 
     def devices(self):
         with self.lock:
@@ -61,7 +64,15 @@ class Store:
             if not job_id:
                 for item in items:
                     if isinstance(item['result'], dict):
+                        item['artifact_available'] = bool(item['result'].get('archive'))
                         item['result'].pop('archive', None)
+            now = time.time()
+            for item in items:
+                started, finished = item.get('started_at'), item.get('finished_at')
+                item['elapsed_seconds'] = max(0.0, (finished or now) - started) if started else None
+                completed_at = finished or (item.get('updated') if item.get('state') in ('done', 'failed') else None)
+                item['wall_seconds'] = max(0.0, (completed_at or now) - item['created']) if item.get('created') else None
+                item['elapsed_basis'] = 'run' if started else ('queue_and_run' if completed_at else None)
             return items
 
     def submit(self, data):
@@ -73,14 +84,17 @@ class Store:
             raise ValueError('depends_on must be a list of at most 32 job IDs')
         if len(set(dependencies)) != len(dependencies):
             raise ValueError('depends_on contains duplicate IDs')
+        source_path = data.get('source_path')
+        if source_path is not None and (not isinstance(source_path, str) or len(source_path) > 2048 or '\0' in source_path):
+            raise ValueError('source_path must be a string of at most 2048 characters')
         job_id, now = uuid.uuid4().hex, time.time()
         with self.lock:
             for dependency in dependencies:
                 if not self.db.execute('SELECT 1 FROM jobs WHERE id=?', (dependency,)).fetchone():
                     raise ValueError('Unknown dependency job: ' + dependency)
-            self.db.execute('INSERT INTO jobs(id,target,kind,payload,state,device,created,updated,result,depends_on) VALUES(?,?,?,?,?,?,?,?,?,?)',
+            self.db.execute('INSERT INTO jobs(id,target,kind,payload,state,device,created,updated,result,depends_on,source_path,source_recorded) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
                             (job_id, data.get('target') or '', kind, json.dumps(payload),
-                             'queued', None, now, now, None, json.dumps(dependencies)))
+                             'queued', None, now, now, None, json.dumps(dependencies), source_path, 1))
             self.db.commit()
         return {'id': job_id, 'state': 'queued'}
 
@@ -111,8 +125,9 @@ class Store:
                     continue
                 states = [self.db.execute('SELECT state FROM jobs WHERE id=?', (dep,)).fetchone() for dep in dependencies]
                 if any(state is None or state['state'] == 'failed' for state in states):
-                    self.db.execute("UPDATE jobs SET state='failed',result=?,updated=? WHERE id=?",
-                                    (json.dumps({'error': 'A dependency job failed'}), time.time(), candidate['id']))
+                    now = time.time()
+                    self.db.execute("UPDATE jobs SET state='failed',result=?,updated=?,finished_at=? WHERE id=?",
+                                    (json.dumps({'error': 'A dependency job failed'}), now, now, candidate['id']))
                 elif all(state['state'] == 'done' for state in states):
                     eligible.append(candidate)
             candidates = eligible
@@ -124,8 +139,9 @@ class Store:
                     requirements_for(candidate['kind'], operation, payload.get('options')))
             row = next((candidate for candidate in candidates if node_supports(candidate)), None)
             if row:
-                self.db.execute("UPDATE jobs SET state='running', device=?, updated=? WHERE id=?",
-                                (device, time.time(), row['id']))
+                now = time.time()
+                self.db.execute("UPDATE jobs SET state='running', device=?, updated=?, started_at=COALESCE(started_at, ?) WHERE id=?",
+                                (device, now, now, row['id']))
             self.db.commit()
             return {'job': None if row is None else {'id': row['id'], 'kind': row['kind'], 'payload': json.loads(row['payload'])}}
 
@@ -136,11 +152,24 @@ class Store:
                 raise ValueError('Unknown job or wrong device')
             if row['state'] != 'running':
                 return {'accepted': False, 'state': row['state']}
-            state = 'done' if data.get('ok') else 'failed'
-            self.db.execute('UPDATE jobs SET state=?, updated=?, result=? WHERE id=?',
-                            (state, time.time(), json.dumps(data.get('result', {})), row['id']))
+            state, now = ('done' if data.get('ok') else 'failed'), time.time()
+            self.db.execute('UPDATE jobs SET state=?, updated=?, finished_at=?, result=? WHERE id=?',
+                            (state, now, now, json.dumps(data.get('result', {})), row['id']))
             self.db.commit()
             return {'accepted': True, 'state': state}
+
+    def record_output_path(self, job_id, output_path):
+        if not isinstance(output_path, str) or not output_path or len(output_path) > 2048 or '\0' in output_path:
+            raise ValueError('output_path must be a non-empty string of at most 2048 characters')
+        with self.lock:
+            row = self.db.execute('SELECT state FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if row is None:
+                raise ValueError('Unknown job')
+            if row['state'] != 'done':
+                raise ValueError('Only completed jobs can have a saved output path')
+            self.db.execute('UPDATE jobs SET output_path=? WHERE id=?', (output_path, job_id))
+            self.db.commit()
+        return {'id': job_id, 'output_path': output_path}
 
 
 def make_server(host, port, store, require_token=True):
@@ -189,11 +218,18 @@ def make_server(host, port, store, require_token=True):
                     data = json.loads(self.rfile.read(size))
                     if not isinstance(data, dict):
                         raise ValueError('Expected JSON object')
-                    actions = {'/api/jobs': store.submit, '/api/poll': store.poll, '/api/complete': store.complete}
-                    if path not in actions:
+                    if path == '/api/jobs':
+                        result = store.submit(data)
+                    elif path == '/api/poll':
+                        result = store.poll(data)
+                    elif path == '/api/complete':
+                        result = store.complete(data)
+                    elif path.startswith('/api/jobs/') and path.endswith('/output'):
+                        job_id = path[len('/api/jobs/'):-len('/output')].strip('/')
+                        result = store.record_output_path(job_id, data.get('output_path'))
+                    else:
                         self.respond(404, {'error': 'Unknown endpoint'})
                         return
-                    result = actions[path](data)
                 self.respond(200, result)
             except (ValueError, TypeError, KeyError) as exc:
                 self.respond(400, {'error': str(exc)})

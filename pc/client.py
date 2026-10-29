@@ -86,7 +86,11 @@ def run_workflow(client, source, steps, target='', workflow_root='data/workflows
                 payload = {'operation': step.get('operation'), 'options': step.get('options', {}),
                            'prompt': step.get('prompt', '')}
                 payload['archive'] = pack_input(current_input)
-                request = {'kind': step['kind'], 'target': target, 'payload': payload}
+                step_source = (str(Path(source).resolve()) if index == 0 and source else
+                               ('no input (optional task)' if index == 0 else
+                                f'workflow {workflow_id} step {index} input (previous step output)'))
+                request = {'kind': step['kind'], 'target': target, 'payload': payload,
+                           'source_path': step_source}
                 if dependency_mode and previous_job:
                     request['depends_on'] = [previous_job]
                 job = client.request('/api/jobs', request)
@@ -218,9 +222,11 @@ def submit_task(client, kind, source, target='', operation=None, options=None, p
     operation, _ = validate_task(kind, payload)
     if not source and not CATALOG[kind].get('optional_input'):
         raise ValueError('This task requires input files')
+    source_path = str(Path(source).resolve()) if source else None
     if not per_file:
         payload['archive'] = pack_input(source)
-        return client.request('/api/jobs', {'kind': kind, 'target': target, 'payload': payload})
+        return client.request('/api/jobs', {'kind': kind, 'target': target, 'payload': payload,
+                                            'source_path': source_path})
     if not supports_per_file(kind, operation) or not source:
         raise ValueError('Per-file distribution is unsupported for this task / operation')
     root = Path(source).resolve()
@@ -237,7 +243,8 @@ def submit_task(client, kind, source, target='', operation=None, options=None, p
     manifest.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
     try:
         for name, archive in packed:
-            job = client.request('/api/jobs', {'kind': kind, 'target': target,
+            file_path = str((root / name).resolve()) if root.is_dir() else str(root)
+            job = client.request('/api/jobs', {'kind': kind, 'target': target, 'source_path': file_path,
                                  'payload': {**payload, 'archive': archive, 'source_name': name}})
             result['jobs'].append({'input': name, **job})
             manifest.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -281,7 +288,9 @@ def main():
     else:
         data = client.request('/api/jobs/' + args.id)
         if args.output:
-            print(save_result(data, args.output))
+            output_path = save_result(data, args.output)
+            client.request('/api/jobs/' + args.id + '/output', {'output_path': output_path})
+            print(output_path)
             return
         if (data.get('result') or {}).get('archive'):
             data['result']['archive'] = '(use --output result.zip to download)'
