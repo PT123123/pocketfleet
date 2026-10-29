@@ -150,6 +150,8 @@ class Console:
                            ('language', 'OCR 语言', 'eng+chi_sim', None)])
         if kind == 'ocr':
             fields.append(('language', 'OCR 语言', 'eng+chi_sim', None))
+        if kind == 'compile':
+            fields.append(('timeout_seconds', '编译超时秒数（60–1800）', '1800', None))
         for key, label, default, choices in fields:
             ttk.Label(self.parameters, text=label).pack(side='left', padx=(0, 4))
             variable = tk.StringVar(value=default)
@@ -162,7 +164,7 @@ class Console:
 
     def task_options(self):
         options = {key: variable.get() for key, variable in self.option_vars.items()}
-        for key in ('width', 'lines_per_file', 'segment_seconds', 'sample_seconds'):
+        for key in ('width', 'lines_per_file', 'segment_seconds', 'sample_seconds', 'timeout_seconds'):
             if key in options:
                 options[key] = int(options[key])
         if 'offset_seconds' in options:

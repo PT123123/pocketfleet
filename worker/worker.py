@@ -373,7 +373,7 @@ class Worker:
                 'rustc': bool(shutil.which('rustc')), 'cargo': bool(shutil.which('cargo')),
                 'cmake': bool(shutil.which('cmake')), 'ninja': bool(shutil.which('ninja')),
                 'free_mb': shutil.disk_usage(self.home).free // (1024 * 1024), 'busy': self.busy}
-        info.update({'worker_version': '0.4.0', 'tasks': available_tasks(info)})
+        info.update({'worker_version': '0.4.1', 'tasks': available_tasks(info)})
         # Refresh the lease before uploading a possibly large result.
         response = self.request('/api/poll', {'id': self.config['id'], 'name': self.config.get('name', platform.node()),
                                             'info': info, 'busy': self.busy})

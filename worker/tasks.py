@@ -20,6 +20,8 @@ import xml.etree.ElementTree as ET
 
 MAX_BYTES = 24 * 1024 * 1024
 MAX_FILES = 1000
+DEFAULT_COMPILE_TIMEOUT = 1800
+MAX_COMPILE_TIMEOUT = 1800
 
 # Operations, dependency and explanations come from one catalog on both ends.
 CATALOG = {
@@ -42,7 +44,7 @@ CATALOG = {
                                       'cargo': ['cargo', 'rustc']},
                 'available_requires_any_sets': [['clang'], ['clang++'], ['rustc'],
                                                 ['cmake', 'ninja', 'clang', 'clang++'], ['cargo', 'rustc']],
-                'help': '在 Termux 上编译 ARM64 本机程序：支持 C/C++ 源码、CMake 工程、单文件 Rust 和 Cargo 工程；只提交可信项目。'},
+                'help': '在 Termux 上编译 ARM64 本机程序：支持 C/C++ 源码、CMake 工程、单文件 Rust 和 Cargo 工程；可设置 60–1800 秒超时；只提交可信项目。'},
     'system_info': {'label': '设备报告', 'operations': ['report'], 'optional_input': True, 'help': '生成设备架构、Python、CPU、磁盘和工具可用性报告。'},
 }
 
@@ -59,6 +61,10 @@ def validate_task(kind, payload):
     options = payload.get('options', {})
     if not isinstance(options, dict):
         raise ValueError('options must be a JSON object')
+    if kind == 'compile' and 'timeout_seconds' in options and (
+            type(options['timeout_seconds']) is not int or
+            not 60 <= options['timeout_seconds'] <= MAX_COMPILE_TIMEOUT):
+        raise ValueError(f'timeout_seconds must be an integer in 60..{MAX_COMPILE_TIMEOUT}')
     if options.get('encoding', 'utf-8-sig') not in ('utf-8', 'utf-8-sig', 'gb18030', 'utf-16', 'latin-1'):
         raise ValueError('Unsupported encoding')
     if 'delimiter' in options and options['delimiter'] not in (',', '\t', ';', '|'):
@@ -610,8 +616,9 @@ def run_process(command, log_path, stop, timeout=60):
 
 
 def compile_native(inputs, outputs, operation, options, stop):
+    timeout = (options or {}).get('timeout_seconds', DEFAULT_COMPILE_TIMEOUT)
     if operation in ('cmake', 'cargo'):
-        return compile_project(inputs, outputs, operation, stop)
+        return compile_project(inputs, outputs, operation, stop, timeout)
     sources_by_language = {
         'c': {'.c'},
         'cpp': {'.cc', '.cpp', '.cxx', '.c++'},
@@ -646,12 +653,12 @@ def compile_native(inputs, outputs, operation, options, stop):
     else:
         command = [compiler, '--edition=2021', '-C', 'opt-level=0', '-o', str(artifact)]
     command.extend(str(path) for path in sources)
-    run_process(command, outputs / 'build.log', stop, timeout=300)
+    run_process(command, outputs / 'build.log', stop, timeout=timeout)
     artifact.chmod(0o700)
     return f'Compiled {len(sources)} {operation} source file(s) for {platform.machine()} Termux; artifact: program'
 
 
-def compile_project(inputs, outputs, operation, stop):
+def compile_project(inputs, outputs, operation, stop, timeout):
     started = time.monotonic()
     build_root = outputs / '.build'
     artifacts = outputs / 'artifacts'
@@ -670,8 +677,10 @@ def compile_project(inputs, outputs, operation, stop):
                      '-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=' + str(artifacts),
                      '-DCMAKE_ARCHIVE_OUTPUT_DIRECTORY=' + str(artifacts)]
         try:
-            run_process(configure, outputs / 'configure.log', stop, timeout=300)
-            remaining = max(1, 300 - int(time.monotonic() - started))
+            run_process(configure, outputs / 'configure.log', stop, timeout=timeout)
+            remaining = timeout - int(time.monotonic() - started)
+            if remaining <= 0:
+                raise RuntimeError('Tool execution timed out')
             run_process([cmake, '--build', str(build_root), '--parallel', '2'],
                         outputs / 'build.log', stop, timeout=remaining)
         finally:
@@ -686,7 +695,7 @@ def compile_project(inputs, outputs, operation, stop):
             raise ValueError('cargo is missing on this Termux node; install it with pkg install rust')
         try:
             run_process([cargo, 'build', '--manifest-path', str(manifest), '--target-dir', str(build_root)],
-                        outputs / 'build.log', stop, timeout=300)
+                        outputs / 'build.log', stop, timeout=timeout)
             target = build_root / 'debug'
             for path in target.iterdir() if target.is_dir() else ():
                 if path.is_file() and (os.access(path, os.X_OK) or path.suffix.lower() in ('.rlib', '.so', '.a')):
