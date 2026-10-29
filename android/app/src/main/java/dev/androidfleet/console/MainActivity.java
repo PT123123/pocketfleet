@@ -2,6 +2,7 @@ package dev.androidfleet.console;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
@@ -27,6 +28,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import org.json.JSONArray;
@@ -55,13 +57,16 @@ public class MainActivity extends Activity {
     private NsdManager nsd;
     private NsdManager.DiscoveryListener discovery;
     private TextView status;
+    private LinearLayout taskList;
+    private TextView taskSummary;
     private SharedPreferences prefs;
     private String deviceId;
     private boolean checking = false;
+    private boolean loadingJobs = false;
     private volatile boolean mdnsScanning = false;
     private long lastAutoDiscoveryAt;
     private final Runnable refresh = new Runnable() {
-        @Override public void run() { checkStatus(); handler.postDelayed(this, 10000); }
+        @Override public void run() { checkStatus(); refreshJobs(); handler.postDelayed(this, 10000); }
     };
 
     @Override public void onCreate(Bundle state) {
@@ -145,6 +150,26 @@ public class MainActivity extends Activity {
         button(workerActions, "停止", false, true, v -> stopWorker());
         actions.addView(workerActions, new LinearLayout.LayoutParams(-1, -2));
         text(actions, "状态约每 10 秒刷新。请允许 Termux 后台运行并关闭电池优化。修改配置后先停止，再重新启动。", 12, MUTED);
+        LinearLayout jobs = card(body, false);
+        LinearLayout jobsHeading = new LinearLayout(this);
+        jobsHeading.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout jobsTitle = new LinearLayout(this);
+        jobsTitle.setOrientation(LinearLayout.VERTICAL);
+        TextView jobsLabel = text(jobsTitle, "任务进度", 18, TEXT);
+        jobsLabel.setTypeface(null, Typeface.BOLD);
+        taskSummary = text(jobsTitle, "连接电脑后显示最近任务", 12, MUTED);
+        jobsHeading.addView(jobsTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        Button reload = new Button(this);
+        reload.setText("刷新"); reload.setAllCaps(false); reload.setTextColor(ACCENT);
+        reload.setTextSize(13); reload.setMinHeight(dp(40));
+        reload.setBackground(rounded(Color.rgb(25, 37, 55), 12, Color.rgb(48, 66, 91), 1));
+        reload.setOnClickListener(v -> refreshJobs());
+        jobsHeading.addView(reload, new LinearLayout.LayoutParams(-2, dp(40)));
+        jobs.addView(jobsHeading, new LinearLayout.LayoutParams(-1, -2));
+        taskList = new LinearLayout(this);
+        taskList.setOrientation(LinearLayout.VERTICAL);
+        taskList.setPadding(0, dp(10), 0, 0);
+        jobs.addView(taskList, new LinearLayout.LayoutParams(-1, -2));
         TextView privacy = text(body, "仅在可信局域网或 USB 隧道使用 HTTP。每台手机同时执行 1 个任务，结果由电脑端下载。", 11, MUTED);
         privacy.setGravity(Gravity.CENTER);
         privacy.setPadding(dp(12), dp(4), dp(12), dp(4));
@@ -420,6 +445,202 @@ public class MainActivity extends Activity {
             final String result = message;
             handler.post(() -> { checking = false; if (!isDestroyed()) status.setText(result); });
         });
+    }
+    private JSONObject getJson(String address, String path, String credential) throws Exception {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection)new URL(address + path).openConnection();
+            connection.setConnectTimeout(5000); connection.setReadTimeout(8000);
+            if (!credential.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + credential);
+            if (connection.getResponseCode() != 200) throw new Exception("HTTP " + connection.getResponseCode());
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            try (InputStream input = connection.getInputStream()) {
+                byte[] buffer = new byte[4096]; int count;
+                while ((count = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, count);
+                    if (output.size() > 2 * 1024 * 1024) throw new Exception("任务列表过大");
+                }
+            }
+            return new JSONObject().put("data", new JSONArray(output.toString("UTF-8")));
+        } finally { if (connection != null) connection.disconnect(); }
+    }
+    private void refreshJobs() {
+        if (loadingJobs || taskList == null || server == null || value(server).isEmpty()) return;
+        loadingJobs = true;
+        String address = value(server), credential = value(token);
+        executor.execute(() -> {
+            JSONArray jobs = null;
+            String error = null;
+            try { jobs = getJson(address, "/api/jobs", credential).getJSONArray("data"); }
+            catch (Exception e) { error = e.getMessage(); }
+            final JSONArray result = jobs;
+            final String failure = error;
+            handler.post(() -> {
+                loadingJobs = false;
+                if (isDestroyed() || taskList == null) return;
+                if (result == null) {
+                    taskSummary.setText("读取任务失败 · " + (failure == null ? "连接错误" : failure));
+                    return;
+                }
+                renderJobs(result);
+            });
+        });
+    }
+    private void renderJobs(JSONArray jobs) {
+        taskList.removeAllViews();
+        int running = 0, queued = 0;
+        int count = Math.min(jobs.length(), 30);
+        for (int i = 0; i < count; i++) {
+            JSONObject job = jobs.optJSONObject(i);
+            if (job == null) continue;
+            if ("running".equals(job.optString("state"))) running++;
+            if ("queued".equals(job.optString("state"))) queued++;
+        }
+        taskSummary.setText(jobs.length() + " 条最近任务  ·  " + running + " 执行中  ·  " + queued + " 排队中");
+        if (jobs.length() == 0) {
+            TextView empty = text(taskList, "还没有任务。任务提交到电脑后会显示在这里。", 13, MUTED);
+            empty.setPadding(dp(4), dp(10), dp(4), dp(10));
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            JSONObject job = jobs.optJSONObject(i);
+            if (job != null) addJobCard(job);
+        }
+    }
+    private void addJobCard(JSONObject job) {
+        String state = job.optString("state", "unknown");
+        int stateColor = "done".equals(state) ? Color.rgb(74, 222, 128) :
+                "failed".equals(state) ? Color.rgb(248, 113, 113) :
+                "running".equals(state) ? ACCENT : Color.rgb(251, 191, 36);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(13), dp(14), dp(12));
+        card.setBackground(rounded(Color.rgb(11, 19, 33), 15, Color.rgb(36, 50, 70), 1));
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
+        cardParams.bottomMargin = dp(9);
+        taskList.addView(card, cardParams);
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView kind = inlineText(titleRow, taskKind(job.optString("kind")), 15, TEXT);
+        kind.setTypeface(null, Typeface.BOLD);
+        TextView pill = inlineText(titleRow, stateLabel(state), 11, stateColor);
+        pill.setGravity(Gravity.CENTER);
+        pill.setPadding(dp(9), dp(5), dp(9), dp(5));
+        pill.setBackground(rounded(Color.rgb(24, 37, 55), 99, stateColor, 1));
+        LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(-2, -2);
+        pillParams.leftMargin = dp(8);
+        pill.setLayoutParams(pillParams);
+        card.addView(titleRow, new LinearLayout.LayoutParams(-1, -2));
+        String operation = job.optString("operation", "");
+        String typeLine = operation.isEmpty() ? "任务类别：" + taskKind(job.optString("kind", "unknown"))
+                : "操作：" + operationLabel(operation) + "  ·  类别：" + taskKind(job.optString("kind", "unknown"));
+        TextView meta = text(card, typeLine, 12, MUTED);
+        meta.setPadding(0, dp(7), 0, dp(3));
+        ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);
+        progress.setProgressTintList(ColorStateList.valueOf(stateColor));
+        progress.setProgressBackgroundTintList(ColorStateList.valueOf(Color.rgb(37, 50, 68)));
+        progress.setIndeterminate("running".equals(state));
+        if ("done".equals(state) || "failed".equals(state)) progress.setProgress(100);
+        else progress.setProgress(0);
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(-1, dp(5));
+        progressParams.topMargin = dp(6); progressParams.bottomMargin = dp(7);
+        card.addView(progress, progressParams);
+        String duration = durationLabel(job);
+        String device = job.optString("device", "");
+        String id = job.optString("id", "");
+        TextView foot = text(card, duration + (device.isEmpty() ? "" : "  ·  设备 " + shortId(device)) +
+                (id.isEmpty() ? "" : "  ·  #" + shortId(id)), 11, Color.rgb(171, 185, 204));
+        foot.setPadding(0, dp(2), 0, 0);
+        card.setOnClickListener(v -> showJobDetails(job));
+        card.setClickable(true);
+        card.setForeground(new RippleDrawable(ColorStateList.valueOf(Color.rgb(70, 91, 118)), null, null));
+    }
+    private String taskKind(String kind) {
+        switch (kind) {
+            case "compile": return "安卓原生编译";
+            case "ffmpeg": return "音视频转换";
+            case "organize": return "文档分类与正文";
+            case "agent": return "文档 Agent";
+            case "checksum": return "文件校验";
+            case "dedupe": return "文件去重";
+            case "table": return "表格数据转换";
+            case "text": return "批量文本处理";
+            case "logs": return "日志统计";
+            case "archive": return "压缩与解压";
+            case "image": return "批量图片处理";
+            case "media_info": return "媒体信息";
+            case "subtitle": return "字幕处理";
+            case "ocr": return "扫描件 OCR";
+            case "system_info": return "设备报告";
+            default: return kind.isEmpty() ? "未知任务" : kind;
+        }
+    }
+    private String operationLabel(String operation) {
+        switch (operation) {
+            case "cargo": return "Cargo / Rust 工程";
+            case "cmake": return "CMake 工程";
+            case "cpp": return "C++ 单文件";
+            case "c": return "C 单文件";
+            case "rust": return "Rust 单文件";
+            default: return operation;
+        }
+    }
+    private String stateLabel(String state) {
+        switch (state) {
+            case "queued": return "排队中";
+            case "running": return "执行中";
+            case "done": return "已完成";
+            case "failed": return "失败";
+            default: return "未知状态";
+        }
+    }
+    private String durationLabel(JSONObject job) {
+        String state = job.optString("state", "");
+        double run = job.optDouble("elapsed_seconds", -1);
+        double wall = job.optDouble("wall_seconds", -1);
+        if ("queued".equals(state)) return "排队 " + formatDuration(wall);
+        if ("running".equals(state)) return "已运行 " + formatDuration(run);
+        if (run >= 0) return "运行 " + formatDuration(run) + (wall >= 0 ? "  ·  总计 " + formatDuration(wall) : "");
+        return wall >= 0 ? "总耗时 " + formatDuration(wall) : "耗时未记录";
+    }
+    private String formatDuration(double seconds) {
+        long total = Math.max(0, (long)seconds);
+        long hours = total / 3600, minutes = (total % 3600) / 60, secs = total % 60;
+        if (hours > 0) return hours + "小时 " + minutes + "分";
+        if (minutes > 0) return minutes + "分 " + secs + "秒";
+        return secs + "秒";
+    }
+    private String shortId(String id) { return id.length() <= 8 ? id : id.substring(0, 8); }
+    private void showJobDetails(JSONObject job) {
+        String operation = job.optString("operation", "");
+        String device = job.optString("device", "");
+        StringBuilder details = new StringBuilder();
+        details.append("状态：").append(stateLabel(job.optString("state", "")))
+                .append("\n任务类型：").append(taskKind(job.optString("kind", "")));
+        if (!operation.isEmpty()) details.append("\n编译操作：").append(operationLabel(operation));
+        details.append("\n进度：").append("running".equals(job.optString("state"))
+                ? "Worker 正在执行（任务暂未提供百分比）" : stateLabel(job.optString("state", "")));
+        details.append("\n耗时：").append(durationLabel(job));
+        details.append("\n创建时间：").append(formatTimestamp(job.optDouble("created", 0)));
+        if (device.isEmpty()) details.append("\n执行设备：等待分配");
+        else details.append("\n执行设备：").append(device);
+        String target = job.optString("target", "");
+        if (!target.isEmpty()) details.append("\n指定设备：").append(target);
+        String id = job.optString("id", "");
+        if (!id.isEmpty()) details.append("\n任务 ID：").append(id);
+        JSONObject result = job.optJSONObject("result");
+        if (result != null) {
+            String summary = result.optString("summary", result.optString("error", ""));
+            if (!summary.isEmpty()) details.append("\n\n结果：\n").append(summary);
+        }
+        new AlertDialog.Builder(this).setTitle(taskKind(job.optString("kind", "任务详情")))
+                .setMessage(details.toString()).setPositiveButton("关闭", null).show();
+    }
+    private String formatTimestamp(double timestamp) {
+        if (timestamp <= 0) return "未记录";
+        java.text.SimpleDateFormat format = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault());
+        return format.format(new java.util.Date((long)(timestamp * 1000)));
     }
     @Override protected void onResume() { super.onResume(); handler.post(refresh); }
     @Override protected void onPause() { handler.removeCallbacks(refresh); super.onPause(); }
