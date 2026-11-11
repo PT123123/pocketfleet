@@ -53,7 +53,7 @@ public class MainActivity extends Activity {
     private static final String SETUP = "pkg update && pkg install python ffmpeg poppler tesseract tesseract-data-eng tesseract-data-chi_sim -y\nmkdir -p ~/.termux\ngrep -q '^allow-external-apps=true$' ~/.termux/termux.properties 2>/dev/null || printf '\\nallow-external-apps=true\\n' >> ~/.termux/termux.properties\ntermux-reload-settings\n";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private EditText server, token, name, modelUrl, model, key;
+    private EditText server, token, name, modelUrl, model, key, haWebhook;
     private NsdManager nsd;
     private NsdManager.DiscoveryListener discovery;
     private TextView status;
@@ -68,6 +68,9 @@ public class MainActivity extends Activity {
     private boolean loadingJobs = false;
     private volatile boolean mdnsScanning = false;
     private long lastAutoDiscoveryAt;
+    private String lastNodeState = "";
+    private String lastNodeTask = "";
+    private int haHeartbeatTick = 0;
     private final Runnable refresh = new Runnable() {
         @Override public void run() { checkStatus(); refreshJobs(); handler.postDelayed(this, 10000); }
     };
@@ -161,6 +164,25 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(-2, -2);
         pillParams.topMargin = dp(18);
         hero.addView(statusPill, pillParams);
+        // 主操作前移：首页即可一键启停，无需进二级页
+        LinearLayout heroActions = new LinearLayout(this);
+        heroActions.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams heroButtonParams = new LinearLayout.LayoutParams(0, dp(46), 1);
+        heroButtonParams.setMargins(dp(2), dp(16), dp(2), 0);
+        Button startMain = new Button(this);
+        startMain.setText("启动节点"); startMain.setAllCaps(false); startMain.setTextColor(Color.rgb(10, 22, 40));
+        startMain.setTextSize(14); startMain.setTypeface(null, Typeface.BOLD); startMain.setMinHeight(dp(1));
+        startMain.setBackground(rounded(ACCENT, 13, 0, 0));
+        startMain.setOnClickListener(v -> startWorker());
+        heroActions.addView(startMain, heroButtonParams);
+        Button stopMain = new Button(this);
+        stopMain.setText("停止"); stopMain.setAllCaps(false); stopMain.setTextColor(TEXT);
+        stopMain.setTextSize(14); stopMain.setMinHeight(dp(1));
+        stopMain.setBackground(rounded(Color.rgb(25, 37, 55), 13, Color.rgb(48, 66, 91), 1));
+        stopMain.setOnClickListener(v -> stopWorker());
+        heroActions.addView(stopMain, heroButtonParams);
+        hero.addView(heroActions, new LinearLayout.LayoutParams(-1, -2));
+        text(hero, "启动后节点在后台自动运行，无需打开任何终端界面。", 11, MUTED).setPadding(dp(2), dp(10), 0, 0);
 
         LinearLayout connection = card(body, false);
         section(connection, "01", "连接电脑", "同一局域网下自动查找，或填写电脑的 mDNS 地址。", true);
@@ -174,21 +196,17 @@ public class MainActivity extends Activity {
         button(connection, "保存并检查连接", false, false, v -> { if (save()) checkStatus(); });
 
         LinearLayout setup = card(body, false);
-        section(setup, "02", "准备运行环境", "首次使用需要安装并初始化 Termux。", false);
-        text(setup, "复制准备命令，在 Termux 中粘贴运行。完成后回来授权并启动节点。", 13, Color.rgb(194, 205, 221));
-        button(setup, "复制 Termux 准备命令", true, false, v -> {
-            ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("Termux setup", SETUP));
-            status.setText("已复制。请打开 Termux，长按粘贴执行，等待安装完成。");
-        });
+        section(setup, "02", "首次配置（一次性）", "一条命令自动装好运行环境，全程不需要打开终端。", false);
+        text(setup, "点「复制配置命令」→ 点「授权执行」→ 点「启动节点」。命令会经系统接口在后台执行安装，然后自动拉起节点；只有排查问题时才需要打开 Termux 看日志。", 13, Color.rgb(194, 205, 221));
         LinearLayout setupActions = new LinearLayout(this);
         setupActions.setOrientation(LinearLayout.HORIZONTAL);
-        button(setupActions, "打开 Termux", false, false, v -> {
-            Intent launch = getPackageManager().getLaunchIntentForPackage("com.termux");
-            if (launch == null) status.setText("请先安装 Termux，详见项目 README。");
-            else startActivity(launch);
+        button(setupActions, "复制配置命令", true, false, v -> {
+            ((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("PocketFleet setup", SETUP));
+            status.setText("已复制。在 Termux 里长按粘贴执行一次即可（等安装完成后回到本页启动节点）。");
         });
         button(setupActions, "授权执行", false, false, v -> requestPermissions(new String[]{PERMISSION}, 1));
         setup.addView(setupActions, new LinearLayout.LayoutParams(-1, -2));
+        text(setup, "排查问题时：Termux 内运行 cat ~/.android-fleet/worker.log 可看节点日志。", 11, MUTED);
 
         body = bodies[1];
         LinearLayout agent = card(body, false);
@@ -206,6 +224,13 @@ public class MainActivity extends Activity {
         button(workerActions, "停止", false, true, v -> stopWorker());
         actions.addView(workerActions, new LinearLayout.LayoutParams(-1, -2));
         text(actions, "状态约每 10 秒刷新。请允许 Termux 后台运行并关闭电池优化。修改配置后先停止，再重新启动。", 12, MUTED);
+
+        LinearLayout haCard = card(body, false);
+        section(haCard, "04", "Home Assistant 状态上报", "节点状态（在线 / 执行任务中 / 离线）变化时推送到 HA，可在仪表盘看到每台手机。", false);
+        haWebhook = field(haCard, "HA webhook 地址 · 可选", "http://192.168.x.x:8123/api/webhook/<id>", "ha_webhook", false);
+        button(haCard, "发送测试事件", false, false, v -> {
+            if (saveHa()) pushHa("online", "手动测试");
+        });
         body = bodies[2];
         LinearLayout jobs = card(body, false);
         LinearLayout jobsHeading = new LinearLayout(this);
@@ -475,6 +500,8 @@ public class MainActivity extends Activity {
         String address = value(server), credential = value(token);
         executor.execute(() -> {
             String message;
+            String nodeState = "pc_fail";
+            String stateTask = "";
             HttpURLConnection connection = null;
             try {
                 connection = (HttpURLConnection)new URL(address + "/api/devices").openConnection();
@@ -491,20 +518,24 @@ public class MainActivity extends Activity {
                 }
                 JSONArray devices = new JSONArray(output.toString("UTF-8"));
                 message = "电脑已连接 · 本机尚未上线，请启动节点";
+                nodeState = "not_running";
                 for (int i = 0; i < devices.length(); i++) {
                     JSONObject d = devices.getJSONObject(i);
                     if (!deviceId.equals(d.optString("id"))) continue;
                     JSONObject info = d.optJSONObject("info");
                     String busy = info == null ? "" : info.optString("busy", "");
                     boolean running = !busy.isEmpty() && !busy.equals("null");
-                    message = (d.optBoolean("online") ? (running ? "执行任务中" : "在线 · 等待任务") : "节点离线（40 秒无心跳）") +
-                            (info == null ? "" : "\nPython " + info.optString("python") + " · ffmpeg " + (info.optBoolean("ffmpeg") ? "可用" : "未安装") +
+                    if (d.optBoolean("online")) {
+                        if (running) { nodeState = "busy"; stateTask = busy; message = "执行任务中"; }
+                        else { nodeState = "online"; message = "在线 · 等待任务"; }
+                    } else { nodeState = "offline"; message = "节点离线（40 秒无心跳）"; }
+                    if (info != null) message = message + "\nPython " + info.optString("python") + " · ffmpeg " + (info.optBoolean("ffmpeg") ? "可用" : "未安装") +
                             " · Agent " + (info.optBoolean("agent") ? "已配置" : "未配置") + "\n可用空间 " + info.optInt("free_mb") + " MB" +
                             " · C/C++ " + (info.optBoolean("clang++") ? "可用" : "未安装") +
                             " · Rust " + (info.optBoolean("rustc") ? "可用" : "未安装") +
                             " · CMake " + (info.optBoolean("cmake") ? "可用" : "未安装") +
                             " · Cargo " + (info.optBoolean("cargo") ? "可用" : "未安装") +
-                            " · 节点 " + info.optString("worker_version", "0.1.0") + "\n可执行任务：" + (info.optJSONArray("tasks") == null ? "3 类（请更新 APK）" : info.optJSONArray("tasks").length() + " 类"));
+                            " · 节点 " + info.optString("worker_version", "0.1.0") + "\n可执行任务：" + (info.optJSONArray("tasks") == null ? "3 类（请更新 APK）" : info.optJSONArray("tasks").length() + " 类");
                     break;
                 }
             } catch (Exception e) {
@@ -514,7 +545,58 @@ public class MainActivity extends Activity {
             }
             finally { if (connection != null) connection.disconnect(); }
             final String result = message;
-            handler.post(() -> { checking = false; if (!isDestroyed()) status.setText(result); });
+            final String finalState = nodeState;
+            final String finalTask = stateTask;
+            handler.post(() -> {
+                checking = false;
+                if (!isDestroyed()) status.setText(result);
+                // HA 状态上报：状态变化立即推，无变化每 30 轮（约 5 分钟）心跳一次；电脑不可达时跳过
+                if (!finalState.equals("pc_fail")) {
+                    boolean changed = !finalState.equals(lastNodeState) || !finalTask.equals(lastNodeTask);
+                    haHeartbeatTick++;
+                    if (changed || haHeartbeatTick >= 30) {
+                        haHeartbeatTick = 0;
+                        lastNodeState = finalState;
+                        lastNodeTask = finalTask;
+                        pushHa(finalState, finalTask);
+                    }
+                }
+            });
+        });
+    }
+    private boolean saveHa() {
+        String url = value(haWebhook).trim();
+        prefs.edit().putString("ha_webhook", url).apply();
+        if (!url.isEmpty() && !url.startsWith("http")) {
+            status.setText("HA webhook 地址要以 http:// 或 https:// 开头");
+            return false;
+        }
+        return true;
+    }
+    /** 把节点状态推给 Home Assistant webhook（pocketfleet 集成），失败静默 */
+    private void pushHa(String state, String task) {
+        String url = prefs.getString("ha_webhook", "");
+        if (url == null || url.trim().isEmpty()) return;
+        String device = value(name).isEmpty() ? deviceId : value(name);
+        executor.execute(() -> {
+            HttpURLConnection connection = null;
+            try {
+                JSONObject payload = new JSONObject()
+                        .put("type", "fleet_node")
+                        .put("device", device)
+                        .put("node_state", state)
+                        .put("task", task == null || task.isEmpty() ? JSONObject.NULL : task);
+                connection = (HttpURLConnection)new URL(url.trim()).openConnection();
+                connection.setConnectTimeout(4000); connection.setReadTimeout(4000);
+                connection.setRequestMethod("POST");
+                connection.setRequestProperty("Content-Type", "application/json");
+                connection.setDoOutput(true);
+                connection.getOutputStream().write(payload.toString().getBytes("UTF-8"));
+                connection.getResponseCode();
+            } catch (Exception e) {
+                // 上报失败不影响节点运行
+            }
+            finally { if (connection != null) connection.disconnect(); }
         });
     }
     private JSONObject getJson(String address, String path, String credential) throws Exception {

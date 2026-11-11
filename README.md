@@ -74,3 +74,15 @@ APK 构建结果和测试结果见 `docs/验证记录.md`。**尚未完成真机
 配对令牌和任务数据库运行时保存在 `data/`，手机配置位于应用与 Termux 私有目录，均不应提交 Git。`.gitignore` 已排除运行数据、本地配置、密钥、日志、构建缓存和签名文件。发布前可运行 `python scripts/check-privacy.py` 检查 Git 暂存区及已跟踪文件。
 
 自定义 Python 路径也可写入 `.local/python-path.txt`（一行完整路径）；`.local/` 仅用于本地设置，不随仓库上传。隐私边界与维护方式见 [隐私说明](docs/隐私说明.md)。编译入口与工具链要求见 [编译任务需求](docs/编译任务需求.md)。
+
+## 0.4.2 变更（2026-11-12）
+
+- **APK 界面去 Termux 化**：首页状态卡直接提供「启动节点 / 停止」，启动后全程无需打开
+  任何终端；原「打开 Termux」按钮已移除，Termux 相关内容收敛为「首次配置（一次性）」
+  ——复制一条配置命令 + 授权执行即可，只有排查问题时才需要看 Termux 日志。
+- **Home Assistant 状态上报**：「节点控制」页新增 HA webhook 配置。节点状态
+  （在线 / 执行任务中 / 离线 / 未上线）变化时即时推送，无变化约 5 分钟心跳一次；
+  HA 侧装 `ha_config/custom_components/pocketfleet` 集成后，每台手机自动生成
+  「在线」binary_sensor、「当前任务」「最近心跳」传感器，60 秒无心跳自动判离线
+  （可在集成选项里调）。仪表盘「PocketFleet」视图已预置这些卡片。
+- `versionCode 7 / versionName 0.4.2`，已发布到 lanpub（Obtainium 直接更新）。
