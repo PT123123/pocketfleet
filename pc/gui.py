@@ -35,7 +35,41 @@ class Console:
         self.jobs_data = {}
         style = ttk.Style()
         style.theme_use('clam')
-        style.configure('Treeview', rowheight=28)
+        self.colors = {
+            'bg': '#0b1220', 'surface': '#111c2e', 'field': '#0a1424',
+            'text': '#e5edf7', 'muted': '#9aabc0', 'accent': '#60a5fa',
+            'border': '#293a52', 'select': '#1d3b60', 'disabled': '#68788d',
+        }
+        root.configure(background=self.colors['bg'])
+        style.configure('.', background=self.colors['bg'], foreground=self.colors['text'],
+                        fieldbackground=self.colors['field'], bordercolor=self.colors['border'],
+                        troughcolor=self.colors['field'], focuscolor=self.colors['accent'],
+                        font=('Microsoft YaHei UI', 9))
+        style.configure('TFrame', background=self.colors['bg'])
+        style.configure('TLabel', background=self.colors['bg'], foreground=self.colors['text'])
+        style.configure('TLabelframe', background=self.colors['bg'], foreground=self.colors['text'],
+                        bordercolor=self.colors['border'])
+        style.configure('TLabelframe.Label', background=self.colors['bg'], foreground=self.colors['accent'])
+        style.configure('TButton', background=self.colors['surface'], foreground=self.colors['text'],
+                        bordercolor=self.colors['border'], padding=(9, 5))
+        style.map('TButton', background=[('active', self.colors['select']), ('disabled', self.colors['bg'])],
+                  foreground=[('disabled', self.colors['disabled'])])
+        style.configure('TEntry', insertcolor=self.colors['text'], padding=5)
+        style.configure('TCombobox', arrowsize=14, padding=4)
+        style.map('TCombobox', fieldbackground=[('readonly', self.colors['field'])],
+                  foreground=[('readonly', self.colors['text'])],
+                  selectbackground=[('readonly', self.colors['select'])],
+                  selectforeground=[('readonly', self.colors['text'])])
+        style.configure('TCheckbutton', background=self.colors['bg'], foreground=self.colors['text'])
+        style.map('TCheckbutton', background=[('active', self.colors['bg'])],
+                  foreground=[('disabled', self.colors['disabled'])])
+        style.configure('Treeview', rowheight=28, background=self.colors['field'],
+                        fieldbackground=self.colors['field'], foreground=self.colors['text'],
+                        bordercolor=self.colors['border'])
+        style.configure('Treeview.Heading', background=self.colors['surface'],
+                        foreground=self.colors['text'], relief='flat')
+        style.map('Treeview', background=[('selected', self.colors['select'])],
+                  foreground=[('selected', '#ffffff')])
         body = ttk.Frame(root, padding=20)
         body.pack(fill='both', expand=True)
         ttk.Label(body, text='PocketFleet', font=('Microsoft YaHei UI', 24, 'bold')).pack(anchor='w')
@@ -89,6 +123,7 @@ class Console:
         self.per_file_box.pack(anchor='w', pady=3)
         ttk.Label(task, text='Agent 要求（仅 Agent 使用；正文会发送给手机上配置的模型服务）').pack(anchor='w')
         self.prompt = tk.Text(task, height=3, font=('Microsoft YaHei UI', 10))
+        self.dark_text(self.prompt)
         self.prompt.insert('1.0', '请阅读输入文档，输出中文摘要、分类建议和待办事项，保存为 Markdown。')
         self.prompt.pack(fill='x', pady=5)
         ttk.Button(task, text='提交任务', command=self.submit).pack(anchor='e')
@@ -185,6 +220,7 @@ class Console:
 
     def build_dialog(self):
         window = tk.Toplevel(self.root)
+        window.configure(background=self.colors['bg'])
         window.title('本机编译 · C++ / Rust / Flutter / Tauri / Android / Windows')
         window.geometry('900x650')
         window.minsize(700, 500)
@@ -229,6 +265,7 @@ class Console:
         log_frame = ttk.Frame(body)
         log_frame.pack(fill='both', expand=True, pady=5)
         log = tk.Text(log_frame, wrap='none', height=20, state='disabled', font=('Consolas', 9))
+        self.dark_text(log)
         scrollbar = ttk.Scrollbar(log_frame, orient='vertical', command=log.yview)
         log.configure(yscrollcommand=scrollbar.set)
         log.pack(side='left', fill='both', expand=True)
@@ -416,6 +453,18 @@ class Console:
         tree.pack(fill='both', expand=True)
         return tree
 
+    def dark_text(self, widget):
+        widget.configure(background=self.colors['field'], foreground=self.colors['text'],
+                         insertbackground=self.colors['text'], selectbackground=self.colors['select'],
+                         selectforeground='#ffffff', highlightbackground=self.colors['border'],
+                         highlightcolor=self.colors['accent'], relief='flat', borderwidth=1)
+
+    def dark_listbox(self, widget):
+        widget.configure(background=self.colors['field'], foreground=self.colors['text'],
+                         selectbackground=self.colors['select'], selectforeground='#ffffff',
+                         highlightbackground=self.colors['border'], highlightcolor=self.colors['accent'],
+                         relief='flat', borderwidth=1)
+
     def start(self):
         try:
             port = int(self.port.get())
@@ -570,6 +619,7 @@ class Console:
             self.status.set('请先启动服务。')
             return
         window = tk.Toplevel(self.root)
+        window.configure(background=self.colors['bg'])
         window.title('顺序工作流')
         window.geometry('780x520')
         body = ttk.Frame(window, padding=12)
@@ -596,6 +646,7 @@ class Console:
         ttk.Entry(form, textvariable=prompt, width=30).pack(side='left', padx=5)
         steps = []
         listing = tk.Listbox(body, height=12)
+        self.dark_listbox(listing)
         listing.pack(fill='both', expand=True, pady=5)
         def selected_kind():
             label = kind.get()
@@ -677,8 +728,10 @@ class Console:
         job['started_display'] = self.format_timestamp(job.get('started_at'))
         job['finished_display'] = self.format_timestamp(job.get('finished_at'))
         window = tk.Toplevel(self.root)
+        window.configure(background=self.colors['bg'])
         window.title('编译任务详情' if job.get('kind') == 'compile' else '任务详情')
         text = tk.Text(window, width=100, height=25, wrap='word')
+        self.dark_text(text)
         text.insert('1.0', json.dumps(job, ensure_ascii=False, indent=2))
         text.configure(state='disabled')
         text.pack(fill='both', expand=True)
